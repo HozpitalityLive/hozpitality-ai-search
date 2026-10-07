@@ -85,7 +85,7 @@ class SearchPlan:
 ENTITY_PATTERNS = {
     "job": r"\b(jobs?|vacanc(?:y|ies)|positions?|careers?|openings?|employment)\b",
     "professional": r"\b(professionals?|candidates?|people|persons?|experts?|talent)\b",
-    "company": r"\b(companies|company|employers?|hotel groups?|businesses?)\b",
+    "company": r"\b(companies|company|employers?|hotel groups?|hotel group|hotel chains?|hotel brands?|businesses?)\b",
     "product": r"\b(products?|marketplace)\b",
     "article": r"\b(articles?|stories?|news|blogs?|blog posts?)\b",
     "event": r"\b(events?|conferences?|exhibitions?|summits?)\b",
@@ -136,9 +136,12 @@ DEPARTMENTS = [
 ]
 
 INDUSTRIES = [
-    "hotels and resorts", "hotels & resorts", "hospitality", "restaurant",
-    "restaurants", "travel", "tourism", "catering", "airline", "cruise",
-    "spa", "wellness", "food and beverage", "f&b",
+    "hotels and resorts", "hotels & resorts", "hotel", "hotels",
+    "hospitality", "hospitality company", "hospitality companies",
+    "restaurant", "restaurants", "resort", "resorts",
+    "travel", "tourism", "catering", "airline", "airlines",
+    "cruise", "cruise line", "cruise lines", "spa", "spas",
+    "wellness", "food and beverage", "f&b",
 ]
 
 COUNTRIES = {
@@ -341,6 +344,19 @@ def understand(query: str) -> SearchPlan:
                 plan.entity_reason = f"role word '{term}' (inferred, weakest signal)"
                 break
 
+    # Hozpitality does not have a hotel/accommodation entity. Hospitality
+    # domains (hotel, resort, restaurant, hospitality, travel, etc.) describe
+    # company records. Explicit job/professional nouns were already resolved by
+    # classify() and therefore always win over this fallback.
+    hospitality_domain = _phrase_in(concept_low, INDUSTRIES)
+    if not entity and hospitality_domain:
+        entity = "company"
+        entity_term = hospitality_domain
+        entity_source = "concept"
+        plan.entity_reason = (
+            f"hospitality domain '{hospitality_domain}' maps to company records"
+        )
+
     plan.entity = entity
     plan.entity_term = entity_term
     plan.entity_source = entity_source
@@ -418,6 +434,8 @@ def understand(query: str) -> SearchPlan:
     removals += list(CITIES.keys()) + list(COUNTRIES.keys())
     removals += [
         "find", "search", "show", "list", "get", "give", "me", "please", "need", "want", "only",
+        "best", "top", "leading", "popular", "famous", "recommended", "recommend", "suggested",
+        "group", "groups", "chain", "chains", "brand", "brands", "property", "properties",
         "looking", "look", "for", "in", "with", "of", "the", "a", "an", "and", "from", "at",
         "i", "am", "can", "could", "would", "should", "who", "that", "this", "there",
         "experienced", "experience", "manage", "managing",

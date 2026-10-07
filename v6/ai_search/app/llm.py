@@ -82,6 +82,15 @@ Rules:
 - "chef jobs" means entity=job and keyword=chef.
 - "find chefs" / "chefs in Dubai" can mean professional unless the query
   explicitly asks for jobs/vacancies/positions.
+- Hozpitality does NOT have a hotel/accommodation entity. "hotel", "resort",
+  "restaurant", "hospitality", "travel", "tourism", "catering", "airline",
+  "cruise", "spa" and similar domain words are company/industry context.
+- "best hotels in Los Angeles", "hotel groups in Dubai", "top restaurants
+  in Mumbai" and "hospitality companies in Singapore" mean entity=company.
+- "hotel jobs in Los Angeles" means entity=job with hotel as an industry keyword.
+- "hotel managers in Los Angeles" means entity=professional with hotel as an
+  industry keyword, unless an explicit job/vacancy/position noun is present.
+- Never infer job intent merely because a hospitality domain or role word appears.
 - Keep useful search concepts in keywords; remove conversational filler.
 - Normalize common location names when obvious:
   Dubai -> Dubai, United Arab Emirates

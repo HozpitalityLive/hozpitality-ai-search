@@ -37,6 +37,34 @@ WEAK_NOUNS: dict[str, str] = {
     r"people|persons?|talents?|experts?": "professional",
 }
 
+# Hospitality domain words are NOT entities in Hozpitality. They describe
+# the kind of company/business the user wants. A domain-only request such as
+# "best hotels in Los Angeles" therefore targets company records.
+HOSPITALITY_COMPANY_DOMAIN_RE = re.compile(
+    r"\b(?:hotel|hotels|hotel\s+group|hotel\s+groups|hotel\s+chain|hotel\s+chains|"
+    r"hotel\s+brand|hotel\s+brands|resort|resorts|resort\s+group|"
+    r"hospitality|hospitality\s+company|hospitality\s+companies|"
+    r"restaurant|restaurants|restaurant\s+group|restaurant\s+groups|"
+    r"travel\s+company|travel\s+companies|travel\s+group|travel\s+groups|"
+    r"tourism\s+company|tourism\s+companies|tourism\s+group|tourism\s+groups|"
+    r"catering\s+company|catering\s+companies|airline|airlines|"
+    r"cruise\s+line|cruise\s+lines|spa|spas|wellness\s+company|"
+    r"wellness\s+companies)\b",
+    re.I,
+)
+
+# A role + a hospitality domain means people/professionals unless an explicit
+# job noun is present. This prevents "hotel managers in Dubai" from becoming
+# a job search while preserving "hotel manager jobs in Dubai" -> job.
+HOSPITALITY_ROLE_RE = re.compile(
+    r"\b(?:hotel|hotels|resort|resorts|hospitality|restaurant|restaurants|"
+    r"travel|tourism|catering|airline|airlines|cruise|spa|wellness)\b.*\b"
+    r"(?:chef|chefs|cook|cooks|manager|managers|director|directors|"
+    r"recruiter|recruiters|developer|developers|waiter|waiters|"
+    r"bartender|bartenders|housekeeper|housekeepers|receptionist|"
+    r"receptionists|sommelier|steward|stewards|engineer|engineers)\b"
+)
+
 _NOUN_RE = [
     (re.compile(rf"\b(?:{p})\b"), e, "strong") for p, e in ENTITY_NOUNS.items()
 ] + [(re.compile(rf"\b(?:{p})\b"), e, "weak") for p, e in WEAK_NOUNS.items()]
@@ -332,6 +360,33 @@ def classify(text: str) -> Classification:
             filters={"is_supplier": True},
             reason="suppliers are companies with company.is_supplier (migrate_companies.py)",
             consumed=[supplier.group(0)],
+        )
+
+    # A hospitality domain + professional role is a people search unless the
+    # query explicitly contains a job/employment noun. Explicit nouns above
+    # already win, so "hotel manager jobs" remains a job search.
+    if HOSPITALITY_ROLE_RE.search(low):
+        return Classification(
+            kind="search",
+            entity="professional",
+            strength="concept",
+            term="hospitality role",
+            reason="hospitality domain + professional role implies professional",
+        )
+
+    # Domain-only hospitality requests target companies in Hozpitality.
+    # Examples: "best hotels in Los Angeles", "top restaurants in Dubai",
+    # "hotel groups in Singapore", "hospitality companies in Mumbai".
+    if HOSPITALITY_COMPANY_DOMAIN_RE.search(low):
+        match = HOSPITALITY_COMPANY_DOMAIN_RE.search(low)
+        return Classification(
+            kind="search",
+            entity="company",
+            strength="concept",
+            term=match.group(0) if match else "hospitality domain",
+            reason="hospitality domain maps to company records; domain is not a separate entity",
+            filters={},
+            consumed=[],
         )
 
     weak = sorted(f for f in found if f[2] == "weak")
