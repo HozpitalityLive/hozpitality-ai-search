@@ -614,6 +614,41 @@ def _question_field(low: str) -> str | None:
     return None
 
 
+def _named_result_reference(
+    low: str, state: dict[str, Any]
+) -> tuple[str | None, int | None]:
+    """Resolve a follow-up that names a result instead of using #/ordinal refs.
+
+    The UI displays result titles, so users naturally type things such as
+    ``Hyatt Hotels more details`` or ``tell me about the Biltmore``. These are
+    references to the current result list, not new searches. Resolve them
+    against the latest displayed page before normal search/entity detection.
+
+    Returns ``(result_key, zero_based_index)``. Only the latest page is used so
+    an old result with the same title cannot hijack a new conversation turn.
+    """
+    last_keys = list(state.get("last_results") or [])
+    history = state.get("result_history") or []
+    if not last_keys or not history:
+        return None, None
+
+    by_key = {str(item.get("key")): item for item in history if item.get("key")}
+    candidates: list[tuple[int, str, str]] = []
+    for index, key in enumerate(last_keys):
+        item = by_key.get(str(key))
+        title = _clean(str(item.get("title") or "")) if item else ""
+        if not title:
+            continue
+        candidates.append((index, str(key), title.casefold()))
+
+    # Prefer the longest title when one result title is contained in another.
+    candidates.sort(key=lambda item: len(item[2]), reverse=True)
+    for index, key, title in candidates:
+        if re.search(rf"(?<!\w){re.escape(title)}(?!\w)", low):
+            return key, index
+    return None, None
+
+
 # ---------------------------------------------------------------------------
 # Removals
 # ---------------------------------------------------------------------------
@@ -813,6 +848,43 @@ def interpret(message: str, state: dict[str, Any] | None = None) -> TurnIntent:
             intent.refs = [r - 1 if r > 0 else r for r in refs][:1]
             intent.question_field = _question_field(low)
             intent.open_link = bool(re.search(r"\b(?:open|link|url|apply|view)\b", low))
+            return intent
+
+    # Users frequently refer to a result by its displayed title instead of
+    # saying "the first one". Examples:
+    #   "Hyatt Hotels more details"
+    #   "tell me more about Hyatt Hotels"
+    #   "Hyatt Hotels address"
+    #   "what do you know about Biltmore Los Angeles"
+    # Resolve the title against the latest displayed results before treating
+    # the message as a fresh search. This works for jobs, companies,
+    # professionals, products, articles, events and awards.
+    named_key, named_index = _named_result_reference(low, state)
+    if named_key is not None and named_index is not None:
+        named_item = next(
+            (item for item in (state.get("result_history") or [])
+             if str(item.get("key")) == named_key),
+            None,
+        )
+        named_title = str((named_item or {}).get("title") or "").casefold()
+        detail_cue = (
+            bool(DETAIL_VERB_RE.search(low))
+            or _question_field(low) is not None
+            or bool(re.search(
+                r"\b(?:profile|overview|description|history|contact|website|address|phone|email)\b",
+                low,
+            ))
+        )
+        # A named result + an explicit detail cue is a continuation. We also
+        # accept a title-only message when it is exactly the displayed title;
+        # this makes clicking/typing a result name behave like opening it.
+        title_only = bool(named_title and low.strip(" .!? ") == named_title)
+        if detail_cue or title_only:
+            intent.action = "detail"
+            intent.ref_mode = "ordinal"
+            intent.refs = [named_index]
+            intent.question_field = _question_field(low)
+            intent.open_link = bool(re.search(r"\b(?:open|link|url|apply|view|website)\b", low))
             return intent
 
     # "Show me more" (same search, next results).

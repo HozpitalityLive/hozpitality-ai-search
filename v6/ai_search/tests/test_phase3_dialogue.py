@@ -91,6 +91,31 @@ def test_focus_and_previous_references():
 
 
 @pytest.mark.parametrize(
+    "message,ref",
+    [
+        ("Hyatt Hotels more details", 0),
+        ("Tell me more about Hyatt Hotels", 0),
+        ("Hyatt Hotels address", 0),
+        ("what do you know about Hyatt Hotels", 0),
+    ],
+)
+def test_named_result_title_is_a_detail_followup(message, ref):
+    state = {
+        **JOB_STATE,
+        "entity": "company",
+        "keywords": ["hotel"],
+        "last_results": ["company:101", "company:102"],
+        "result_history": [
+            {"key": "company:101", "title": "Hyatt Hotels", "entity_type": "company", "entity_id": "101", "position": 1},
+            {"key": "company:102", "title": "Biltmore Los Angeles", "entity_type": "company", "entity_id": "102", "position": 2},
+        ],
+    }
+    intent = interpret(message, state)
+    assert intent.action == "detail"
+    assert intent.refs == [ref]
+
+
+@pytest.mark.parametrize(
     "message",
     ["Start over", "New search", "Clear", "Reset", "start again", "reset the search"],
 )

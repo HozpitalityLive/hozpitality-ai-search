@@ -288,6 +288,38 @@ def test_tell_me_more_about_the_first_one(chat):
     assert r["results"][0]["url"] == r1["results"][0]["url"]
 
 
+def test_named_company_result_detail_followup(chat):
+    r1 = say(chat, "Find hotels in Los Angeles")
+    assert r1["results"]
+    title = r1["results"][0]["title"]
+    r = say(chat, f"{title} more details")
+    assert r["action"] == "detail"
+    assert r["results"]
+    assert r["results"][0]["title"] == title
+    assert r["detail"]["title"] == title
+
+
+def test_named_job_result_detail_followup(chat):
+    r1 = say(chat, "Find chef jobs in Dubai")
+    assert r1["results"]
+    title = r1["results"][0]["title"]
+    r = say(chat, f"{title} more details")
+    assert r["action"] == "detail"
+    assert r["results"]
+    assert r["results"][0]["title"] == title
+
+
+def test_named_article_result_detail_followup(chat):
+    r1 = say(chat, "Find articles about hotels")
+    if not r1["results"]:
+        pytest.skip("fixture does not contain an article matching the topic")
+    title = r1["results"][0]["title"]
+    r = say(chat, f"{title} more details")
+    assert r["action"] == "detail"
+    assert r["results"]
+    assert r["results"][0]["title"] == title
+
+
 def test_open_the_second_one(chat, url_templates):
     r1 = say(chat, "Find chef jobs in Dubai")
     r = say(chat, "Open the second one")

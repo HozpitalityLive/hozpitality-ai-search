@@ -39,3 +39,26 @@ All changed Python files pass `py_compile`. Direct parser checks passed for the
 regression cases above. The repository's full pytest suite could not be started
 in this environment because the uploaded project's test dependency `mongomock`
 is not installed.
+
+## Follow-up result-title fix
+
+A second conversation-layer bug was fixed after testing the hospitality company flow.
+When the UI displayed a result such as `Hyatt Hotels`, a follow-up such as
+`Hyatt Hotels more details` was being interpreted as a fresh search because the
+conversation parser only recognized ordinal references (`the first one`, `#1`,
+`the second result`, etc.).
+
+The dialogue layer now resolves displayed result titles against the latest result
+page before normal search/entity parsing. This applies to jobs, professionals,
+companies, products, articles, events and awards.
+
+Examples now treated as detail continuations:
+
+- `Hyatt Hotels more details`
+- `Tell me more about Hyatt Hotels`
+- `Hyatt Hotels address`
+- `What do you know about Biltmore Los Angeles`
+- `<job title> more details`
+- `<article title> more details`
+
+The existing ordinal/focus references remain supported.
