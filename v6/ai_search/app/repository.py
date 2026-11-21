@@ -726,6 +726,71 @@ class SearchDocumentsRepository:
 
         return True
 
+    _TAXONOMY_TTL_SECONDS = 300
+
+    def _taxonomy_nodes(self) -> list[dict[str, Any]]:
+        """search_taxonomy nodes (cached per repository for a few minutes)."""
+        import time
+
+        cached = getattr(self, "_taxonomy_cache", None)
+        if cached and time.monotonic() - cached[0] < self._TAXONOMY_TTL_SECONDS:
+            return cached[1]
+        try:
+            nodes = list(
+                self.collection.database[settings.taxonomy_collection]
+                .find({"source": {"$ne": "platform"}}, {"_id": 0, "slug": 1, "name": 1, "synonyms": 1, "parent": 1})
+                .limit(5000)
+            )
+        except Exception:
+            nodes = []
+        self._taxonomy_cache = (time.monotonic(), nodes)
+        return nodes
+
+    def concept_slugs(self, query: str) -> list[str]:
+        """Taxonomy concepts the query names, with all their descendants."""
+        text = " ".join(str(query or "").casefold().split())
+        if not text:
+            return []
+        nodes = self._taxonomy_nodes()
+        named = []
+        for node in nodes:
+            names = [node.get("name") or "", *(node.get("synonyms") or [])]
+            for name in names:
+                name = " ".join(str(name).casefold().split())
+                if name and re.search(rf"(?<![\w&]){re.escape(name)}(?![\w&])", text):
+                    named.append(node["slug"])
+                    break
+        children: dict[str, list[str]] = {}
+        for node in nodes:
+            if node.get("parent"):
+                children.setdefault(node["parent"], []).append(node["slug"])
+        out: list[str] = []
+        stack = list(named)
+        while stack:
+            slug = stack.pop()
+            if slug in out:
+                continue
+            out.append(slug)
+            stack.extend(children.get(slug, []))
+        return out
+
+    def _concept_candidates(self, query: str, filters: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+        slugs = self.concept_slugs(query)
+        if not slugs or limit <= 0:
+            return []
+        concept_filter: dict[str, Any] = {"enrichment.concepts.slug": {"$in": slugs}}
+        if filters:
+            concept_filter = {"$and": [filters, concept_filter]}
+        try:
+            with timed("mongo_ms"):
+                return list(
+                    self.collection.find(concept_filter, self._projection())
+                    .limit(limit)
+                    .max_time_ms(settings.mongodb_max_time_ms)
+                )
+        except Exception:
+            return []
+
     def fetch_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         """Fetch documents by _id, preserving the requested order.
 
@@ -1157,6 +1222,16 @@ class SearchDocumentsRepository:
                             seen.add(doc_id)
                 except Exception:
                     pass
+
+        # Centralized search intelligence: documents the sync tagged with a
+        # hospitality category the query names, including its subcategories
+        # ("hotel linen" -> suppliers/products of bedsheets, duvets, ...).
+        if len(docs) < candidate_limit:
+            for doc in self._concept_candidates(query, filters, candidate_limit - len(docs)):
+                doc_id = str(doc.get("_id"))
+                if doc_id not in seen:
+                    docs.append(doc)
+                    seen.add(doc_id)
 
         # Defensive hard-filter after retrieval.
         docs = [

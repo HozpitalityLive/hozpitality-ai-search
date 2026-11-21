@@ -171,6 +171,9 @@ class Settings:
     embeddings_collection: str = os.getenv(
         "EMBEDDINGS_COLLECTION", "ai_search_embeddings"
     )
+    # Hospitality taxonomy written by the Django search-intelligence sync
+    # (base/search_intelligence). Documents carry enrichment.concepts[].slug.
+    taxonomy_collection: str = os.getenv("TAXONOMY_COLLECTION", "search_taxonomy")
 
     # --- Conversation memory ---------------------------------------------------
     chat_ttl_days: int = _int("CHAT_TTL_DAYS", 30)
