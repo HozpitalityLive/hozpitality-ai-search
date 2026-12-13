@@ -184,9 +184,14 @@ class OllamaChatClient:
                 self._client = None
 
     def payload(
-        self, messages: list[dict[str, str]], *, max_tokens: int, stream: bool
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int,
+        stream: bool,
+        schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return {
+        body: dict[str, Any] = {
             "model": self.model,
             "stream": stream,
             "think": False,
@@ -199,6 +204,11 @@ class OllamaChatClient:
                 "num_ctx": settings.ollama_num_ctx,
             },
         }
+        if settings.ollama_structured_output:
+            from .answers import ANSWER_SCHEMA
+
+            body["format"] = schema or ANSWER_SCHEMA
+        return body
 
     def _precheck(self) -> None:
         if not self.enabled:
@@ -265,13 +275,21 @@ class OllamaChatClient:
         )
 
     # ------------------------------------------------------------------
-    def complete(self, messages: list[dict[str, str]], *, max_tokens: int) -> LlmResult:
+    def complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int,
+        schema: dict[str, Any] | None = None,
+    ) -> LlmResult:
         self._precheck()
         started = time.perf_counter()
         try:
             response = self._sync_client().post(
                 "/api/chat",
-                json=self.payload(messages, max_tokens=max_tokens, stream=False),
+                json=self.payload(
+                    messages, max_tokens=max_tokens, stream=False, schema=schema
+                ),
             )
             response.raise_for_status()
             data = response.json()

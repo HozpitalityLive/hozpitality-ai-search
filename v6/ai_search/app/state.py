@@ -71,6 +71,7 @@ def empty_state() -> dict[str, Any]:
         "focus": None,
         "previous_focus": None,
         "turn": 0,
+        "job_draft": None,                # last chat job draft, for "make it part time"
     }
 
 

@@ -134,6 +134,7 @@ ChatAction = Literal[
     "smalltalk",
     "faq",
     "facet",
+    "job_draft",
 ]
 
 
@@ -190,6 +191,9 @@ class ChatResponse(BaseModel):
     suggestions: list[str] = Field(default_factory=list)
     facets: list[dict[str, Any]] = Field(default_factory=list)
     llm: dict[str, Any] | None = None
+    # Present for action == "job_draft": free-text field values for the
+    # Post Job form. Never saved as a job by this service.
+    job_draft: dict[str, str] | None = None
     request_id: str | None = None
 
 

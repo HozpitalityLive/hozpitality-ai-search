@@ -150,7 +150,9 @@ class Settings:
     # much shorter budget than answer generation.
     ollama_query_timeout_seconds: float = _float("OLLAMA_QUERY_TIMEOUT_SECONDS", 8)
     ollama_connect_timeout_seconds: float = _float("OLLAMA_CONNECT_TIMEOUT_SECONDS", 3)
-    ollama_keep_alive: str = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
+    # Keep the model in GPU memory permanently ("-1m" = never unload). With
+    # "30m" the first visitor after a quiet half hour waited for a cold load.
+    ollama_keep_alive: str = os.getenv("OLLAMA_KEEP_ALIVE", "-1m")
     ollama_num_ctx: int = _int("OLLAMA_NUM_CTX", 4096)
     ollama_temperature: float = _float("OLLAMA_TEMPERATURE", 0.1)
     ollama_max_answer_tokens: int = _int("OLLAMA_MAX_ANSWER_TOKENS", 320)
@@ -160,6 +162,9 @@ class Settings:
     ollama_failure_threshold: int = _int("OLLAMA_FAILURE_THRESHOLD", 3)
     ollama_circuit_reset_seconds: float = _float("OLLAMA_CIRCUIT_RESET_SECONDS", 30)
     chat_llm_enabled: bool = _bool("CHAT_LLM_ENABLED", True)
+    # Constrain answer generation to the {answer, suggestions} JSON schema via
+    # Ollama structured output. Set false to fall back to prompt-only JSON.
+    ollama_structured_output: bool = _bool("OLLAMA_STRUCTURED_OUTPUT", True)
 
     # --- Semantic search ------------------------------------------------------
     semantic_search_enabled: bool = (
@@ -189,7 +194,26 @@ class Settings:
     )
     # Only trust X-User-Id when a trusted proxy/auth gateway sets it.
     trust_user_header: bool = _bool("TRUST_USER_HEADER", False)
+    # Django SimpleJWT TokenVerifyView, e.g. http://127.0.0.1:8002/base/api/token/verify/
+    # Empty = every chat user is a guest (no per-user conversation ownership).
+    token_verify_url: str = os.getenv("HOZ_TOKEN_VERIFY_URL", "")
+    token_verify_timeout_seconds: float = float(
+        os.getenv("HOZ_TOKEN_VERIFY_TIMEOUT_SECONDS", "3")
+    )
+    # Turn types that may call the LLM. Everything else is answered by code
+    # from the search results (exact, instant). Kinds: search, more, faq,
+    # compare, detail, job_draft.
+    chat_llm_kinds: tuple[str, ...] = field(
+        default_factory=lambda: _list("CHAT_LLM_KINDS", "compare,detail,job_draft,prep")
+    )
     rate_limit_chat_per_minute: int = _int("RATE_LIMIT_CHAT_PER_MINUTE", 30)
+    # Server-side guest allowance (0 = off). Counted per client IP per day,
+    # in memory; members with a verified token are not limited by it.
+    guest_chat_turns_per_day: int = _int("GUEST_CHAT_TURNS_PER_DAY", 0)
+    # Allowed browser origins for /chat/ws, comma-separated (empty = any).
+    ws_allowed_origins: tuple[str, ...] = field(
+        default_factory=lambda: _list("WS_ALLOWED_ORIGINS")
+    )
     rate_limit_search_per_minute: int = _int("RATE_LIMIT_SEARCH_PER_MINUTE", 120)
     cors_allow_origins: tuple[str, ...] = field(
         default_factory=lambda: _list(

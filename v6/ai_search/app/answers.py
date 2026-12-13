@@ -33,51 +33,136 @@ SYSTEM_PROMPT = (
     "3. For search requests, distinguish the total matching count from the number of records shown. "
     "If total_matches is supplied, explicitly state the total first, then explain that the displayed "
     "records are the top results (for example, 'I found 240 waiter jobs. Here are the top 5.'). "
-    "Never treat the displayed page size as the total. "
-    "4. Decide the most useful presentation format from the user's question and the supplied data. "
-    "Use paragraph for a simple explanation, bullets for independent items, numbered for ordered "
-    "steps, sections when multiple named items each need a description, and comparison only when "
-    "the user asks to compare. Do not force a list when a paragraph is clearer.\n"
-    "4. Never repeat URLs or internal implementation details.\n"
-    "5. Generate 2-4 contextual follow-up suggestions that are directly related to the current "
-    "answer and supported by the supplied data. Do not use generic suggestions such as 'Show me more', "
-    "'Tell me more', 'What else?', or 'Compare the first two' unless they are genuinely relevant.\n"
-    "6. Return ONLY valid JSON matching the requested schema. Do not wrap the JSON in markdown fences.\n"
-    "7. Keep the answer concise. Section descriptions should normally be 1-2 sentences. "
-    "Do not duplicate the same information in both answer and sections.\n"
+    "Never treat the displayed page size as the total.\n"
+    "4. The result cards shown under your answer already display every record's title, company, "
+    "location, salary and link. Do NOT list or describe the records one by one. Write a short "
+    "introduction instead: the total, and at most one useful observation that is supported by the data "
+    "(for example a common location, employer or seniority).\n"
+    "5. Never repeat URLs or internal implementation details.\n"
+    "6. Give 2-4 short follow-up suggestions (under 12 words each) that refine or extend the current "
+    "request and are supported by the data. Avoid generic ones such as 'Show me more' or 'Tell me more'.\n"
+    "7. Return ONLY a JSON object with the keys \"answer\" and \"suggestions\". "
+    "Keep \"answer\" under 60 words.\n"
 )
+
+# JSON schema passed to Ollama's structured-output ``format`` so the model
+# cannot emit anything else. ``answer`` comes first so it can be streamed.
+ANSWER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string"},
+        "suggestions": {
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": 4,
+        },
+    },
+    "required": ["answer", "suggestions"],
+}
 
 TASK_INSTRUCTIONS = {
     "search": (
-        "Answer the user's request from the supplied search data. If total_matches is supplied and "
-        "greater than zero, state the total number of matching records and then state that the displayed "
-        "records are the top results. Choose the appropriate presentation format. If the data contains "
-        "multiple named items with meaningful descriptions, prefer "
-        "sections. Return JSON with this exact shape: "
-        '{"answer":"short introduction or explanation","format":"paragraph|bullets|numbered|sections",'
-        '"sections":[{"title":"item name","description":"short grounded description","bullets":["optional"]}],'
-        '"suggestions":["2-4 contextual follow-up questions"]}.'
+        "Write the short introduction for these search results. If total_matches is greater than zero, "
+        "state the total number of matching records, then say the cards show the top results. "
+        'Return {"answer": "...", "suggestions": ["..."]}.'
     ),
     "more": (
-        "Answer from these additional search results. Choose the appropriate presentation format. "
-        "Return the same JSON shape with 2-4 contextual suggestions."
+        "Write one or two sentences introducing these additional results. "
+        'Return {"answer": "...", "suggestions": ["..."]}.'
     ),
     "compare": (
-        "Compare the supplied records for the user's question. Use only listed field values. "
-        "Return JSON with format='comparison', a concise answer, optional sections if useful, and "
-        "2-4 contextual follow-up suggestions."
+        "A comparison table of the supplied records is shown separately. In one to three sentences, "
+        "point out the most important differences, using only the listed field values. "
+        'Return {"answer": "...", "suggestions": ["..."]}.'
     ),
     "detail": (
-        "Describe the supplied record for the user's question. Use paragraph unless bullets or sections "
-        "clearly improve comprehension. Return the same JSON shape with 2-4 contextual suggestions."
+        "Answer the user's question about the supplied record in at most three sentences, using only "
+        'its fields. Return {"answer": "...", "suggestions": ["..."]}.'
+    ),
+    "prep": (
+        "The user is preparing to apply or interview for the supplied job. Give 4-6 short, practical "
+        "preparation tips as a markdown bullet list inside \"answer\", each tied to something stated in the "
+        "job record (duties, requirements, level, company). Do not invent requirements, salaries or facts "
+        "about the company. Up to 130 words. Return {\"answer\": \"...\", \"suggestions\": [\"...\"]}."
     ),
     "faq": (
-        "Answer the user's information question using the supplied FAQ data. If the answer contains "
-        "multiple named options, plans, features, categories or concepts and each has useful detail, "
-        "present them as sections with a short description below each name. Otherwise use a paragraph "
-        "or bullets. Return the same JSON shape with 2-4 contextual follow-up suggestions."
+        "Answer the user's information question using only the supplied FAQ data. If there are several "
+        "named options, you may use a short markdown bullet list inside \"answer\" (at most 5 bullets). "
+        'Keep it under 90 words. Return {"answer": "...", "suggestions": ["..."]}.'
     ),
 }
+
+_ANSWER_KEY_RE = re.compile(r'"answer"\s*:\s*"')
+_SIMPLE_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+class AnswerTextStreamer:
+    """Turn streamed JSON output into user-visible text.
+
+    The model streams ``{"answer": "...", "suggestions": [...]}``. Only the
+    decoded ``answer`` string should reach the browser; the full raw text is
+    still validated by ``validate_response`` when the stream ends. Plain-text
+    (legacy, non-JSON) output is passed through unchanged.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self._mode = "detect"  # detect -> seek -> value -> done | plain
+
+    def feed(self, delta: str) -> str:
+        if not delta or self._mode == "done":
+            return ""
+        if self._mode == "plain":
+            return delta
+        self._buffer += delta
+        if self._mode == "detect":
+            stripped = self._buffer.lstrip()
+            if not stripped:
+                return ""
+            if not stripped.startswith("{"):
+                self._mode = "plain"
+                out, self._buffer = self._buffer, ""
+                return out
+            self._mode = "seek"
+        if self._mode == "seek":
+            match = _ANSWER_KEY_RE.search(self._buffer)
+            if not match:
+                return ""
+            self._buffer = self._buffer[match.end():]
+            self._mode = "value"
+        return self._drain()
+
+    def _drain(self) -> str:
+        out: list[str] = []
+        buf = self._buffer
+        i = 0
+        while i < len(buf):
+            ch = buf[i]
+            if ch == '"':
+                self._mode = "done"
+                self._buffer = ""
+                return "".join(out)
+            if ch == "\\":
+                if i + 1 >= len(buf):
+                    break  # escape split across chunks
+                code = buf[i + 1]
+                if code == "u":
+                    if i + 6 > len(buf):
+                        break
+                    try:
+                        out.append(chr(int(buf[i + 2 : i + 6], 16)))
+                    except ValueError:
+                        pass
+                    i += 6
+                    continue
+                out.append(_SIMPLE_ESCAPES.get(code, code))
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        self._buffer = buf[i:]
+        return "".join(out)
+
 
 NOT_SPECIFIED = "Not specified"
 
@@ -181,6 +266,68 @@ def search_answer(
             "Here are some related results you can check."
         )
     return f"{prefix}I couldn't find any {target}. Try broadening the location or removing a filter."
+
+
+def _top_values(values: list[str], limit: int) -> list[str]:
+    counts: dict[str, int] = {}
+    for value in values:
+        value = " ".join((value or "").split())
+        if value:
+            counts[value] = counts.get(value, 0) + 1
+    return [v for v, _ in sorted(counts.items(), key=lambda kv: -kv[1])][:limit]
+
+
+def search_highlight(state: dict[str, Any], results: list[dict[str, Any]]) -> str:
+    """One factual sentence about the visible results (no LLM)."""
+    if state.get("entity") != "job" or len(results) < 2:
+        return ""
+    employers = _top_values(
+        [clean_untrusted_text(r.get("company"), 80) or "" for r in results], 3
+    )
+    if len(employers) < 2:
+        return ""
+    listed = ", ".join(employers[:-1]) + f" and {employers[-1]}"
+    return f"Employers here include {listed}."
+
+
+def search_suggestions(
+    state: dict[str, Any],
+    results: list[dict[str, Any]],
+    *,
+    total_matches: int,
+    shown: int,
+) -> list[str]:
+    """Follow-ups built from what is on screen, phrased the way the dialogue
+    layer understands them (tests check each phrasing)."""
+    out: list[str] = []
+    if total_matches > shown and results:
+        out.append("Show more")
+    if len(results) >= 2:
+        out.append("Compare 1 and 2")
+    if results:
+        out.append("Tell me more about the first one")
+    location = state.get("location") or {}
+    if not location.get("city") and results:
+        cities = _top_values(
+            [
+                clean_untrusted_text((r.get("location") or {}).get("city"), 60) or ""
+                for r in results
+            ],
+            1,
+        )
+        if cities:
+            out.append(f"Only in {cities[0]}")
+    return list(dict.fromkeys(out))[:4]
+
+
+def faq_suggestions(results: list[dict[str, Any]]) -> list[str]:
+    """Other matching FAQ questions (stored titles), as follow-ups."""
+    out: list[str] = []
+    for result in results[1:4]:
+        title = clean_untrusted_text(result.get("title"), 90) or ""
+        if title and title.endswith("?"):
+            out.append(title)
+    return out[:3]
 
 
 # ---------------------------------------------------------------------------

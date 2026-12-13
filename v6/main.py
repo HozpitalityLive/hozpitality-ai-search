@@ -414,6 +414,22 @@ def create_app() -> FastAPI:
             "version": "6.1.0",
         }
 
+    # The Vanna text-to-SQL agent, the Postgres global search and the schema
+    # explorer ran public routes (/api/vanna/*, /api/search, /api/schema) as a
+    # privileged database role. They are off unless explicitly enabled for an
+    # internal, authenticated deployment.
+    if _env_flag("ENABLE_LEGACY_SQL_API"):
+        _register_legacy_sql_api(app)
+
+    return app
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _register_legacy_sql_api(app: FastAPI) -> None:
+    """Vanna text-to-SQL + Postgres search. Internal use only; see docs/audit."""
     # LLM
     provider = os.getenv("LLM_PROVIDER", "gemini").lower()
     if provider == "ollama":
@@ -736,8 +752,6 @@ Never invent a generic table such as `jobs` when a Hozpitality-specific table ma
     chat_handler = ChatHandler(agent=agent)
     register_chat_routes(app, chat_handler)
 
-    return app
-
 
 app = create_app()
 
@@ -746,5 +760,5 @@ if __name__ == "__main__":
 
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", "8085"))
-    print(f"Starting Vanna server at http://{host}:{port}")
+    print(f"Starting Hozpitality AI Search at http://{host}:{port}")
     uvicorn.run(app, host=host, port=port)

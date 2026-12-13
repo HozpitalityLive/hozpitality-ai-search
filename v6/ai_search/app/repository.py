@@ -1019,6 +1019,141 @@ class SearchDocumentsRepository:
         except Exception:
             return 0
 
+    def _match_filters(
+        self,
+        query: str,
+        *,
+        entity: str | None,
+        city: str | None,
+        country: str | None,
+        structured: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Candidate match filters for a query: text index first, then the
+        token-regex fallback (same semantics as count_search_matches)."""
+        filters = self._filter(
+            entity=entity, city=city, country=country, status=None, is_live=None,
+            structured=structured,
+        )
+        query = str(query or "").strip()
+        if not query or not tokens(query):
+            return [filters] if filters else []
+        text_filter: dict[str, Any] = {"$text": {"$search": query}}
+        if filters:
+            text_filter = {"$and": [text_filter, filters]}
+        candidates = [text_filter]
+        q_tokens = [t for t in tokens(query) if len(t) >= 3][:8]
+        if q_tokens:
+            token_clauses = [
+                {"$or": [
+                    {field: {"$regex": _token_pattern(token), "$options": "i"}}
+                    for field in schema_map.search_fields(entity)
+                ]}
+                for token in q_tokens
+            ]
+            fallback: dict[str, Any] = {"$and": token_clauses}
+            if filters:
+                fallback = {"$and": [filters, fallback]}
+            candidates.append(fallback)
+        return candidates
+
+    def top_values(
+        self,
+        query: str,
+        *,
+        entity: str,
+        path: str,
+        city: str | None = None,
+        country: str | None = None,
+        structured: dict[str, Any] | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Most common values of a field among records matching a query,
+        e.g. the companies with the most open chef jobs in Dubai."""
+        for match in self._match_filters(
+            query, entity=entity, city=city, country=country, structured=structured
+        ):
+            if path.startswith("company."):
+                # Confidential jobs must never reveal their employer.
+                match = {"$and": [match, {"metadata.is_confidential": {"$ne": True}},
+                                  {"metadata.hide_company_details": {"$ne": True}}]}
+            pipeline: list[dict[str, Any]] = [
+                {"$match": match},
+                {"$group": {"_id": f"${path}", "count": {"$sum": 1}}},
+                {"$match": {"_id": {"$nin": [None, ""]}}},
+                {"$sort": {"count": -1, "_id": 1}},
+                {"$limit": limit},
+            ]
+            try:
+                with timed("mongo_ms"):
+                    try:
+                        rows = list(self.collection.aggregate(pipeline, maxTimeMS=settings.mongodb_max_time_ms))
+                    except TypeError:  # test doubles without maxTimeMS support
+                        rows = list(self.collection.aggregate(pipeline))
+            except Exception:
+                continue
+            return [
+                {"name": str(r["_id"]), "count": int(r["count"])}
+                for r in rows
+                if isinstance(r.get("_id"), str)
+            ]
+        return []
+
+    def matching_docs(
+        self,
+        query: str,
+        *,
+        entity: str,
+        city: str | None = None,
+        country: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Raw matching records (for aggregating ids, e.g. job alerts)."""
+        for match in self._match_filters(query, entity=entity, city=city, country=country):
+            try:
+                with timed("mongo_ms"):
+                    return list(
+                        self.collection.find(match, self._projection())
+                        .limit(limit)
+                        .max_time_ms(settings.mongodb_max_time_ms)
+                    )
+            except Exception:
+                continue
+        return []
+
+    def package_faqs(self) -> list[dict[str, Any]]:
+        """The package/pricing FAQ records (faq documents with package_details)."""
+        try:
+            with timed("mongo_ms"):
+                return list(
+                    self.collection.find(
+                        {"entity_type": "faq", "package_details": {"$exists": True}},
+                        {"answer": 1, "question": 1, "title": 1, "package_details": 1},
+                    )
+                    .limit(20)
+                    .max_time_ms(settings.mongodb_max_time_ms)
+                )
+        except Exception:
+            return []
+
+    def company_jobs(self, company_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        """Open jobs posted by one company (by the company's user id)."""
+        try:
+            cid: Any = int(company_id)
+        except (TypeError, ValueError):
+            return []
+        try:
+            with timed("mongo_ms"):
+                return list(
+                    self.collection.find(
+                        {"entity_type": "job", "company.id": cid},
+                        {"title": 1, "job.title": 1, "location": 1, "metadata.created_at": 1, "slug": 1, "source": 1},
+                    )
+                    .limit(limit)
+                    .max_time_ms(settings.mongodb_max_time_ms)
+                )
+        except Exception:
+            return []
+
     def search(
         self,
         query: str,

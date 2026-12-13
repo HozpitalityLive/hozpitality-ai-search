@@ -20,6 +20,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
+from . import answers
+from .auth import bearer_token, get_verifier
 from .chat_service import PreparedTurn
 from .config import settings
 from .container import get_container
@@ -73,7 +75,9 @@ def _guard(
     if not api_key_valid(api_key or request.query_params.get("api_key")):
         metrics.incr("auth_rejected")
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
-    user_id = trusted_user_id(user_header)
+    user_id = get_verifier().user_id(
+        bearer_token(request.headers.get("authorization"))
+    ) or trusted_user_id(user_header)
     limit = (
         settings.rate_limit_chat_per_minute
         if kind == "chat"
@@ -398,11 +402,15 @@ async def stream_turn(
     stopped = False
     if turn.llm_messages:
         parts: list[str] = []
+        # The model streams JSON; only the decoded "answer" text is shown live.
+        visible_text = answers.AnswerTextStreamer()
         stream = chat.llm.astream(turn.llm_messages, max_tokens=turn.max_tokens)
         try:
             async for delta in stream:
                 parts.append(delta)
-                yield {**base, "type": "delta", "data": {"text": delta}}
+                visible = visible_text.feed(delta)
+                if visible:
+                    yield {**base, "type": "delta", "data": {"text": visible}}
                 if stop.is_set():
                     stopped = True
                     break
@@ -451,6 +459,11 @@ async def chat_websocket(websocket: WebSocket) -> None:
         metrics.incr("auth_rejected")
         await websocket.close(code=4401, reason="unauthorized")
         return
+    origin = (websocket.headers.get("origin") or "").rstrip("/")
+    if settings.ws_allowed_origins and origin not in settings.ws_allowed_origins:
+        metrics.incr("ws_origin_rejected")
+        await websocket.close(code=4403, reason="origin not allowed")
+        return
     await websocket.accept()
     owner = trusted_user_id(websocket.headers.get("x-user-id"))
     host = websocket.client.host if websocket.client else None
@@ -486,6 +499,18 @@ async def chat_websocket(websocket: WebSocket) -> None:
             continue
         if kind == "stop":
             continue  # nothing in progress
+        if kind == "auth":
+            # {"type": "auth", "token": "<site access token>"}; sent once after
+            # connecting so the token never appears in a URL or access log.
+            token = data.get("token") if isinstance(data, dict) else None
+            verified = await run_in_threadpool(
+                get_verifier().user_id, token if isinstance(token, str) else None
+            )
+            if verified:
+                owner = verified
+                rate_key = f"chat:{_client_key(host, websocket.headers, owner)}"
+            await send({"type": "auth", "data": {"authenticated": bool(verified)}})
+            continue
 
         with request_context(
             data.get("request_id") if isinstance(data, dict) else None
@@ -521,6 +546,27 @@ async def chat_websocket(websocket: WebSocket) -> None:
                     }
                 )
                 continue
+            if owner is None and settings.guest_chat_turns_per_day > 0:
+                guest_ok, guest_retry = rate_limiter.allow(
+                    f"guest-day:{_client_key(host, websocket.headers, None)}",
+                    settings.guest_chat_turns_per_day,
+                    window_seconds=86_400,
+                )
+                if not guest_ok:
+                    metrics.incr("guest_limit_reached")
+                    await send(
+                        {
+                            "type": "error",
+                            "request_id": rid,
+                            "data": {
+                                "message": "You have reached the guest limit. Sign in to keep chatting.",
+                                "code": 429,
+                                "retry_after": guest_retry,
+                                "reason": "guest_limit",
+                            },
+                        }
+                    )
+                    continue
             metrics.incr("chat_requests")
             metrics.incr("chat_ws_requests")
 
@@ -617,7 +663,8 @@ async def chat_stream(
 ) -> StreamingResponse:
     """Server-Sent Events variant of the WebSocket protocol."""
     with request_context(x_request_id, body.conversation_id) as rid:
-        owner = _guard(request, "chat", x_api_key, x_user_id)
+        # _guard may verify a bearer token over HTTP; keep it off the event loop.
+        owner = await run_in_threadpool(_guard, request, "chat", x_api_key, x_user_id)
     metrics.incr("chat_requests")
     stop = asyncio.Event()
 

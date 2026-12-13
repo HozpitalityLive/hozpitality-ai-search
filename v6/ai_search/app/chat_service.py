@@ -22,11 +22,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import answers
+from . import answers, features, job_draft
 from .config import settings
 from .conversation import ConversationRepository
 from .dialogue import ENTITY_LABELS, TurnIntent, entity_label, interpret
-from .evidence import company_name
+from .evidence import company_name, first_text, location_parts, nested
 from .observability import (
     current_timings,
     ensure_timings,
@@ -35,6 +35,7 @@ from .observability import (
     set_conversation_id,
 )
 from .ollama_client import LlmUnavailable, OllamaChatClient
+from .results import result_payload
 from .query_understanding import LOCATION_QUESTION, TYPE_QUESTIONS
 from .service import SearchService
 from .state import (
@@ -76,12 +77,15 @@ class PreparedTurn:
     state: dict[str, Any]
     response: dict[str, Any]
     fallback_answer: str
+    # Used when the LLM is skipped or fails (code-built, grounded).
+    fallback_suggestions: list[str] = field(default_factory=list)
     llm_kind: str | None = None
     llm_messages: list[dict[str, str]] | None = None
     max_tokens: int = 320
     allowed_urls: set[str] = field(default_factory=set)
     allowed_counts: set[int] = field(default_factory=set)
     result_refs: list[str] = field(default_factory=list)
+    owner_id: str | None = None
     started: float = field(default_factory=time.perf_counter)
 
 
@@ -202,8 +206,33 @@ class ChatService:
         version = conversation.get("version")
         limit = min(max(int(limit), 1), settings.max_results)
 
+        original_message = message
+        translated = None
+        language = features.script_language(message)
+        if language:
+            translated = self._translate(message)
+            if translated:
+                message = translated
+
         intent = interpret(message, state)
+        feature = None if (language and not translated) else self._feature_route(message, state)
+        if language and not translated:
+            intent.action = "language"
+        elif feature:
+            intent.action = feature
+        elif job_draft.is_job_request(message):
+            intent.action = "job_draft"
         handler = {
+            "language": self._language_fallback,
+            "draft_edit": self._draft_edit,
+            "my_jobs": self._my_jobs,
+            "job_alert": self._job_alert,
+            "top_hiring": self._top_hiring,
+            "count": self._count,
+            "packages": self._packages,
+            "rfq": self._rfq,
+            "prep": self._prep,
+            "awards": self._awards,
             "reset": self._reset,
             "smalltalk": self._smalltalk,
             "clarify": self._clarify_generic,
@@ -213,6 +242,7 @@ class ChatService:
             "related_entity": self._related_entity,
             "faq": self._faq,
             "facet": self._facet,
+            "job_draft": self._job_draft,
         }.get(intent.action, self._search)
 
         new_state = copy.deepcopy(state)
@@ -241,8 +271,14 @@ class ChatService:
             state=new_state,
             response={},
             fallback_answer="",
+            owner_id=owner_id,
         )
         handler(turn, intent, state, history, limit)
+        self._attach_howto(turn, message)
+        if translated:
+            turn.response["translated_query"] = {"language": language, "text": translated}
+            turn.fallback_answer = f'({language}: "{translated}") {turn.fallback_answer}'.strip()
+            turn.user_message = original_message
         turn.response.setdefault("results", [])
         turn.response.setdefault("related_results", [])
         turn.response.setdefault(
@@ -254,12 +290,21 @@ class ChatService:
         turn.response["references"] = self._references(turn.state)
         turn.response.setdefault("suggestions", self._suggestions(turn))
         turn.result_refs = list(turn.state.get("last_results") or [])
+        if turn.llm_messages and turn.llm_kind not in settings.chat_llm_kinds:
+            # Answered by code from the search results: exact and instant.
+            turn.llm_messages = None
+            turn.response["llm"] = {"used": False, "fallback_reason": "deterministic"}
+            metrics.incr("llm_skipped_deterministic")
         if turn.llm_messages and not self.llm.enabled:
             # Deterministic-only mode (CHAT_LLM_ENABLED=false or no Ollama
             # configured) is a configuration, not a failure.
             turn.llm_messages = None
             turn.response["llm"] = {"used": False, "fallback_reason": "disabled"}
             metrics.incr("llm_disabled_answers")
+        if not turn.llm_messages and not turn.response.get("suggestions"):
+            turn.response["suggestions"] = list(turn.fallback_suggestions)
+        if not turn.llm_messages:
+            turn.response.setdefault("llm", {"used": False, "fallback_reason": "deterministic"})
         return turn
 
     def finalize(self, turn: PreparedTurn, llm_text: str | None) -> dict[str, Any]:
@@ -298,6 +343,8 @@ class ChatService:
                 turn.response["llm"] = {"used": True}
         elif turn.llm_messages and "llm" not in turn.response:
             self.note_fallback(turn, "no_output")
+        if answer is None and not turn.response.get("suggestions"):
+            turn.response["suggestions"] = list(turn.fallback_suggestions)
         answer = answer or turn.fallback_answer
         turn.response["answer"] = answer
         turn.response.setdefault(
@@ -336,6 +383,387 @@ class ChatService:
     # Handlers
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Platform features (features.py): routing and handlers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _feature_route(message: str, state: dict[str, Any]) -> str | None:
+        if features.is_draft_edit(message, state):
+            return "draft_edit"
+        if job_draft.is_job_request(message):
+            return None
+        if features.is_my_jobs(message):
+            return "my_jobs"
+        if features.alert_query(message) is not None:
+            return "job_alert"
+        if features.top_hiring_query(message) is not None:
+            return "top_hiring"
+        if features.count_query(message):
+            return "count"
+        if features.is_package_question(message):
+            return "packages"
+        if features.rfq(message):
+            return "rfq"
+        if features.is_prep(message):
+            return "prep"
+        if features.is_award_question(message):
+            return "awards"
+        return None
+
+    @property
+    def _repo(self) -> Any:
+        return self.search.repository
+
+    def _translate(self, message: str) -> str | None:
+        """Arabic/Hindi question -> English search request (one short LLM call)."""
+        if not self.llm.enabled:
+            return None
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Translate the user's message into a short English request for a hospitality "
+                    "jobs and business search. Keep names of places, companies and job titles. "
+                    'Return only JSON: {"text": "..."}'
+                ),
+            },
+            {"role": "user", "content": message[:500]},
+        ]
+        try:
+            result = self.llm.complete(
+                messages,
+                max_tokens=80,
+                schema={"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+            )
+        except Exception:
+            metrics.incr("translate_failed")
+            return None
+        match = re.search(r'"text"\s*:\s*"([^"]{2,200})"', result.text or "")
+        text = " ".join((match.group(1) if match else "").split())
+        if not text or features.script_language(text):
+            return None
+        metrics.incr("translated_questions")
+        return text
+
+    def _language_fallback(self, turn, intent, state, history, limit) -> None:
+        turn.action = "clarify"
+        turn.state = {**copy.deepcopy(state), "turn": turn.state.get("turn")}
+        turn.fallback_answer = (
+            "I can't read that language right now. Please ask in English, for example "
+            '"Chef jobs in Dubai" or "Hotel linen suppliers in UAE".'
+        )
+        turn.response["suggestions"] = ["Chef jobs in Dubai", "Hotel linen suppliers in UAE"]
+
+    def _attach_howto(self, turn: PreparedTurn, message: str) -> None:
+        if turn.action not in {"faq", "clarify", "search"} or turn.response.get("actions"):
+            return
+        links = features.howto_links(message)
+        if not links:
+            return
+        if turn.action == "search" and turn.response.get("results"):
+            return
+        turn.response["actions"] = links
+        if turn.action != "faq" or not turn.response.get("results"):
+            turn.action = "faq"
+            turn.llm_messages = None
+            turn.fallback_answer = (
+                f"You can do that from the **{links[0]['label']}** page on Hozpitality. "
+                "The button below opens it in a new tab."
+            )
+            turn.response["suggestions"] = []
+            turn.fallback_suggestions = []
+
+    def _run_search_text(self, turn, text: str, state, history, limit) -> TurnIntent:
+        """Run a normal search turn for a rewritten request."""
+        sub = interpret(text, state)
+        if sub.action not in {"search", "clarify"}:
+            sub.action = "search"
+        self._search(turn, sub, state, history, limit)
+        return sub
+
+    def _my_jobs(self, turn, intent, state, history, limit) -> None:
+        """Jobs that fit the signed-in member's own profile."""
+        if not turn.owner_id:
+            turn.action = "clarify"
+            turn.fallback_answer = (
+                "Log in to Hozpitality and I'll match open jobs to your profile. "
+                'Or tell me the role and place, for example "Sous chef jobs in Dubai".'
+            )
+            turn.response["actions"] = [{"label": "Log in", "url": "/login"}]
+            turn.response["suggestions"] = ["Sous chef jobs in Dubai", "Front office jobs in Doha"]
+            return
+        docs = self._repo.fetch_by_ids([f"professional:{turn.owner_id}"])
+        profile = docs[0] if docs else None
+        role = first_text(nested(profile, "professional", "job_role")) if profile else None
+        if not role:
+            turn.action = "clarify"
+            turn.fallback_answer = (
+                "Your Hozpitality profile doesn't have a job role yet, so I can't match jobs to it. "
+                'Add your role to your profile, or tell me what you are looking for, e.g. "Waiter jobs in Dubai".'
+            )
+            turn.response["actions"] = [{"label": "Edit profile", "url": "/dashboard/manage-profile"}]
+            return
+        place = location_parts(profile).get("country")
+        text = f"{role} jobs in {place}" if place else f"{role} jobs anywhere"
+        self._run_search_text(turn, text, state, history, limit)
+        where = f" in {place}" if place else ""
+        turn.response["profile_match"] = {"role": role, "country": place}
+        turn.fallback_answer = f"Based on your profile ({role}{where}): {turn.fallback_answer}"
+        turn.llm_messages = None
+
+    def _count(self, turn, intent, state, history, limit) -> None:
+        """'How many chef jobs are open in UAE?': exact database count."""
+        text = features.count_query(turn.user_message) or turn.user_message
+        self._run_search_text(turn, text, state, history, limit)
+        if turn.action == "clarify":
+            return
+        total = int(turn.response.get("total") or 0)
+        turn.action = "insight"
+        turn.fallback_answer = features.count_answer(total, turn.state)
+        turn.llm_messages = None
+
+    def _top_hiring(self, turn, intent, state, history, limit) -> None:
+        """Companies with the most open jobs for a role/place (aggregate)."""
+        rest = features.top_hiring_query(turn.user_message) or ""
+        if rest.casefold().startswith("in "):
+            text = f"jobs {rest}"
+        elif re.search(r"\s+in\s+", rest):
+            text = re.sub(r"\s+in\s+", " jobs in ", rest, count=1)
+        else:
+            text = f"{rest} jobs".strip()
+        sub = interpret(text, state)
+        plan = sub.plan
+        keywords = " ".join(plan.keywords) if plan else ""
+        city = plan.city if plan else None
+        country = plan.country if plan else None
+        rows = self._repo.top_values(
+            keywords, entity="job", path="company.name", city=city, country=country, limit=8
+        )
+        what = f"{keywords} jobs".strip()
+        turn.action = "insight"
+        turn.state = {**copy.deepcopy(state), "turn": turn.state.get("turn")}
+        turn.fallback_answer = features.top_companies_answer(rows, what, city or country)
+        turn.response["facets"] = rows
+        where = f" in {city or country}" if (city or country) else ""
+        turn.response["suggestions"] = [f"{what} at {r['name']}{where}" for r in rows[:3]]
+
+    def _packages(self, turn, intent, state, history, limit) -> None:
+        answer = features.package_answer(turn.user_message, self._repo.package_faqs())
+        if not answer:
+            turn.action = "faq"
+            self._faq(turn, intent, state, history, limit)
+            return
+        turn.action = "faq"
+        turn.state = {**copy.deepcopy(state), "turn": turn.state.get("turn")}
+        turn.fallback_answer = answer
+        turn.response["actions"] = [{"label": "See all packages", "url": "/packages"}]
+        turn.response["suggestions"] = [
+            "What is included in Hozpitality Pro?",
+            "What does the Free Account include?",
+            "What is the Growth Plan?",
+        ]
+
+    def _rfq(self, turn, intent, state, history, limit) -> None:
+        """Draft a quotation request; the member sends it from a product page."""
+        request = features.rfq(turn.user_message) or {}
+        item = request.get("item") or ""
+        try:
+            from .query_understanding import understand
+
+            where = understand(turn.user_message)
+            place = where.city or where.country
+        except Exception:
+            place = None
+        self._run_search_text(turn, f"{item} products", state, history, limit)
+        message = features.enquiry_message(request, turn.user_message, place)
+        turn.action = "rfq"
+        turn.response["enquiry_draft"] = {
+            "item": item,
+            "quantity": request.get("quantity"),
+            "message": message,
+        }
+        products = [
+            r for r in (turn.response.get("results") or []) if r.get("entity_type") == "product"
+        ]
+        if products:
+            turn.fallback_answer = (
+                f"I drafted a quotation request for {item}. Press **Send request** on a product below: "
+                "it opens the product page with your message filled in, so you can review it and send it to the seller."
+            )
+        else:
+            turn.fallback_answer = (
+                f"I drafted a quotation request for {item}, but I couldn't find it listed by a supplier yet. "
+                "You can copy the request and send it to a supplier from their product page."
+            )
+        turn.response["suggestions"] = [f"Find {item} suppliers", f"{item} suppliers in UAE"]
+        turn.llm_messages = None
+
+    def _prep_target(
+        self, turn: PreparedTurn, state: dict[str, Any], intent: TurnIntent
+    ) -> dict[str, Any] | None:
+        keys: list[str] = []
+        try:
+            refs = resolve_refs(state, intent) if state.get("last_results") else []
+        except Exception:
+            refs = []
+        keys += [str(r.get("key")) for r in refs if isinstance(r, dict) and r.get("key")]
+        for key in (state.get("focus"), *(state.get("last_results") or [])):
+            if isinstance(key, str):
+                keys.append(key)
+        for key in keys:
+            if key.startswith("job:"):
+                docs = self._repo.fetch_by_ids([key])
+                if docs:
+                    return result_payload(docs[0], 0.0, [])
+        return None
+
+    def _prep(self, turn, intent, state, history, limit) -> None:
+        """Interview/CV tips grounded on one job record."""
+        turn.state = {**copy.deepcopy(state), "turn": turn.state.get("turn")}
+        target = self._prep_target(turn, state, intent)
+        if target is None:
+            match = re.search(
+                r"\b(?:for|as)\s+(?:an?\s+|the\s+|my\s+)?(?P<role>[a-z][a-z &/'-]{2,50}?)\s*(?:interview|role|job|position)?\s*$",
+                turn.user_message.rstrip("?!. "),
+                re.I,
+            )
+            role = match.group("role").strip() if match else ""
+            role = re.sub(r"\b(?:an?|the|interview|role|job|position)\b", " ", role, flags=re.I).strip()
+            if role:
+                found = self.search.execute_plan(
+                    interpret(f"{role} jobs anywhere", empty_state()).plan,
+                    original=role, limit=1, clarify=False,
+                )
+                items = found.get("results") or []
+                target = items[0] if items else None
+        turn.action = "prep"
+        if target is None:
+            turn.fallback_answer = (
+                "Which job are you preparing for? Search for it first, then ask "
+                '"How do I prepare for the first one?", or name the role, e.g. "Interview tips for a sous chef".'
+            )
+            return
+        turn.response["results"] = [target]
+        turn.fallback_answer = features.prep_fallback(target)
+        turn.allowed_urls = {target["url"]} if target.get("url") else set()
+        numbers = {int(n) for n in re.findall(r"\b\d{1,4}\b", str(target.get("description") or ""))}
+        turn.allowed_counts = numbers | set(range(0, 11))
+        turn.llm_kind = "prep"
+        turn.llm_messages = answers.build_messages(
+            "prep",
+            user_message=turn.user_message,
+            data={"job": {**answers.result_brief(target, 1), "description": str(target.get("description") or "")[:2500], "facts": target.get("metadata") or {}}},
+            history=history,
+        )
+        turn.max_tokens = settings.ollama_max_answer_tokens
+
+    def _awards(self, turn, intent, state, history, limit) -> None:
+        """Voting and nomination information from the award records."""
+        docs = self._repo.browse(
+            entity="award", city=None, country=None, status=None, is_live=True, limit=50
+        )
+        docs.sort(key=lambda d: (-(int(d.get("year") or 0)), str(d.get("title") or "")))
+        voting = [d for d in docs if (d.get("voting") or {}).get("is_active")]
+        nominating = [d for d in docs if (d.get("links") or {}).get("nomination")]
+        dated = [
+            d for d in voting if (d.get("voting") or {}).get("end_date") or (d.get("dates") or {}).get("voting_end")
+        ]
+        new_state = empty_state()
+        for key in ("result_history", "turn"):
+            new_state[key] = copy.deepcopy(turn.state.get(key))
+        new_state.update({"entity": "award", "entity_source": "awards"})
+        turn.state = new_state
+        shown = (dated or voting or nominating or docs)[:limit]
+        results = [result_payload(d, 0.0, ["awards"]) for d in shown]
+        entries = record_results(new_state, results)
+        for item, entry in zip(results, entries):
+            item["number"] = entry["position"]
+        turn.action = "search"
+        turn.response.update({"results": results, "total": len(docs)})
+        if not docs:
+            turn.fallback_answer = "There are no active Hozpitality awards right now."
+            return
+        parts = []
+        if dated:
+            closing = []
+            for d in dated[:3]:
+                end = (d.get("voting") or {}).get("end_date") or (d.get("dates") or {}).get("voting_end")
+                closing.append(f"{d.get('title')}: voting closes {str(end)[:10]}")
+            parts.append("; ".join(closing) + ".")
+        if voting:
+            parts.append(f"Voting is open for {len(voting)} active award{'s' if len(voting) != 1 else ''}.")
+            if not dated:
+                parts.append("The award records don't list a closing date, so check each award's page for the latest deadline.")
+        if nominating:
+            parts.append(f"{len(nominating)} accept{'s' if len(nominating) == 1 else ''} nominations through the link on its page.")
+        turn.fallback_answer = " ".join(parts) or f"There are {len(docs)} active Hozpitality awards."
+        turn.response["actions"] = [{"label": "All awards", "url": "/awards"}]
+
+    def _job_alert(self, turn, intent, state, history, limit) -> None:
+        """Offer a daily job alert based on real matching jobs (created on the member's click)."""
+        rest = features.alert_query(turn.user_message) or ""
+        turn.state = {**copy.deepcopy(state), "turn": turn.state.get("turn")}
+        keywords, city, country = "", None, None
+        if rest:
+            text = rest if re.search(r"\bjobs?\b", rest, re.I) else (
+                re.sub(r"\s+in\s+", " jobs in ", rest, count=1) if re.search(r"\s+in\s+", rest) else f"{rest} jobs"
+            )
+            plan = interpret(text, state).plan
+            if plan:
+                keywords, city, country = " ".join(plan.keywords), plan.city, plan.country
+        elif state.get("entity") == "job" and has_search(state):
+            keywords = " ".join(state.get("keywords") or [])
+            location = state.get("location") or {}
+            city, country = location.get("city"), location.get("country")
+        turn.action = "job_alert"
+        if not keywords:
+            turn.fallback_answer = (
+                'Which jobs should I alert you about? For example "Alert me about sous chef jobs in Doha".'
+            )
+            turn.response["suggestions"] = ["Alert me about sous chef jobs in Doha"]
+            return
+        docs = self._repo.matching_docs(keywords, entity="job", city=city, country=country, limit=50)
+        if not docs and (city or country):
+            docs = self._repo.matching_docs(keywords, entity="job", limit=50)
+        place = city or country
+        label = (rest or keywords).strip()
+        label = label[:1].upper() + label[1:]
+        if not re.search(r"\bjobs?\b", label, re.I):
+            label = f"{label} jobs" + (f" in {place}" if place and place.casefold() not in label.casefold() else "")
+        offer = features.alert_offer(docs, label=label, location=place)
+        if not offer:
+            turn.fallback_answer = (
+                f"I couldn't find {keywords} jobs to base an alert on. Try a role name, e.g. \"Alert me about waiter jobs\"."
+            )
+            return
+        turn.response["job_alert"] = offer
+        roles = features._join(offer["job_role_names"])
+        turn.fallback_answer = (
+            f"I can set up a daily email alert for new {roles} jobs"
+            + (f" in {place}" if place else "")
+            + ". Press **Create alert** to confirm."
+        )
+        if not turn.owner_id:
+            turn.fallback_answer += " You need to be logged in."
+
+    def _draft_edit(self, turn, intent, state, history, limit) -> None:
+        draft = dict(state.get("job_draft") or {})
+        new, changed = features.apply_draft_edit(draft, turn.user_message)
+        turn.action = "job_draft"
+        turn.state = {**copy.deepcopy(state), "turn": turn.state.get("turn"), "job_draft": new}
+        turn.response["job_draft"] = new
+        if not changed:
+            turn.fallback_answer = (
+                'What should I change in the draft? For example "make it part time", '
+                '"salary AED 4,000 - 5,000 per month", "add accommodation" or "location Doha".'
+            )
+        else:
+            turn.fallback_answer = (
+                f"Updated the draft ({'; '.join(changed)}). Open it in the Post Job form to review and publish."
+            )
+        turn.response["suggestions"] = job_draft.suggestions(new)
+
     def _reset(
         self, turn: PreparedTurn, intent: TurnIntent, state, history, limit
     ) -> None:
@@ -346,6 +774,70 @@ class ChatService:
         self, turn: PreparedTurn, intent: TurnIntent, state, history, limit
     ) -> None:
         turn.fallback_answer = answers.smalltalk_answer(intent.smalltalk)
+
+    def _job_draft(
+        self, turn: PreparedTurn, intent: TurnIntent, state, history, limit
+    ) -> None:
+        """Draft a job post for review in the Post Job form. Writes nothing."""
+        llm = self.llm if "job_draft" in settings.chat_llm_kinds else None
+        draft, reason = job_draft.build_draft(turn.user_message, llm)
+        turn.action = "job_draft"
+        turn.response["job_draft"] = draft if draft.get("job_title") else None
+        turn.response["llm"] = (
+            {"used": True} if reason is None else {"used": False, "fallback_reason": reason}
+        )
+        turn.response["suggestions"] = job_draft.suggestions(draft)
+        turn.fallback_answer = job_draft.answer_text(draft)
+        # The search context is untouched: keep the previous state, plus the
+        # draft so "make it part time" can edit it.
+        turn.state = {
+            **copy.deepcopy(state),
+            "turn": turn.state.get("turn"),
+            "job_draft": draft if draft.get("job_title") else state.get("job_draft"),
+        }
+        if not draft.get("job_title"):
+            return
+        duplicate = self._similar_own_job(turn.owner_id, draft)
+        if duplicate:
+            turn.response["duplicate_job"] = duplicate
+            turn.fallback_answer += (
+                f" Note: you already have an open \"{duplicate['title']}\" job"
+                + (f" in {duplicate['place']}" if duplicate.get("place") else "")
+                + ". You may want to renew or edit it from Manage jobs instead of posting it again."
+            )
+            turn.response["actions"] = [{"label": "Manage jobs", "url": "/dashboard/manage-jobs"}]
+        matches = self._draft_candidates(draft)
+        if matches:
+            turn.response["related_results"] = matches
+            turn.response["related_label"] = "Professionals who may fit this job"
+            turn.fallback_answer += f" I also found {len(matches)} professionals on Hozpitality who may fit."
+
+    def _similar_own_job(self, owner_id: str | None, draft: dict[str, str]) -> dict[str, Any] | None:
+        """An open job of the member's company with the same title words."""
+        if not owner_id:
+            return None
+        wanted = set(re.findall(r"[a-z]{3,}", (draft.get("job_title") or "").casefold()))
+        if not wanted:
+            return None
+        for doc in self._repo.company_jobs(owner_id):
+            title = str(doc.get("title") or nested(doc, "job", "title") or "")
+            if wanted <= set(re.findall(r"[a-z]{3,}", title.casefold())):
+                where = location_parts(doc)
+                return {"title": title, "place": where.get("city") or where.get("country")}
+        return None
+
+    def _draft_candidates(self, draft: dict[str, str]) -> list[dict[str, Any]]:
+        """Up to 3 professional profiles matching the drafted role (no contact details)."""
+        place = draft.get("job_city") or draft.get("job_country")
+        text = f"{draft['job_title']} professionals" + (f" in {place}" if place else " anywhere")
+        try:
+            plan = interpret(text, empty_state()).plan
+            if plan is None or plan.entity != "professional":
+                return []
+            found = self.search.execute_plan(plan, original=text, limit=3, clarify=False)
+        except Exception:
+            return []
+        return [r for r in (found.get("results") or []) if r.get("entity_type") == "professional"][:3]
 
     def _clarify_generic(
         self, turn: PreparedTurn, intent: TurnIntent, state, history, limit
@@ -487,7 +979,14 @@ class ChatService:
             more=more,
             corrected=result.get("corrected_query"),
         )
-        turn.fallback_answer = summary
+        highlight = answers.search_highlight(state, results)
+        turn.fallback_answer = f"{summary} {highlight}".strip()
+        turn.fallback_suggestions = answers.search_suggestions(
+            state,
+            results or related,
+            total_matches=total_matches,
+            shown=len(state.get("shown") or []) or len(results),
+        )
         turn.response.update(
             {
                 "total": total_matches,
@@ -779,6 +1278,7 @@ class ChatService:
             top = results[0]
             answer = (top["metadata"].get("answer") or top.get("description") or "").strip()
             turn.fallback_answer = answer
+            turn.fallback_suggestions = answers.faq_suggestions(results)
         else:
             # A question can be useful even when no FAQ record matches exactly.
             # Fall back to deterministic platform guidance rather than inventing
