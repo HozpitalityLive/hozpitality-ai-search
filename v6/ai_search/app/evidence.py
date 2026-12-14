@@ -219,7 +219,8 @@ def salary_value(doc: dict[str, Any]) -> str | None:
     if range_name:
         return f"{currency} {range_name}".strip()
     price = nested(doc, "pricing", "price")
-    if isinstance(price, (int, float)) and not isinstance(price, bool):
+    # 0 means "price on request" in the marketplace, not free.
+    if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0:
         code = first_text(nested(doc, "pricing", "currency", "code")) or ""
         return f"{code} {price:g}".strip()
     return None

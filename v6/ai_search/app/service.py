@@ -36,6 +36,15 @@ ENTITY_TYPES = {
     "faq",
 }
 
+COUNTRY_FALLBACK_MESSAGE = (
+    "Sorry, we couldn't find any results in this location. "
+    "Would you like to explore other available results in your country?"
+)
+OTHER_COUNTRIES_MESSAGE = (
+    "Sorry, we couldn't find any results in {place}. "
+    "Here are results from other locations; each one shows where it is."
+)
+
 NO_EXACT_MESSAGE = (
     "I couldn't find an exact match for your requested filters. "
     "Here are some related results you can check."
@@ -621,8 +630,69 @@ class SearchService:
 
         related_results: list[dict] = []
         related_label = None
+        location_fallback: dict[str, Any] | None = None
         if not results:
             related_ranked: list[tuple[float, dict, list[str]]] = list(unverified)
+            relaxed_structured = {
+                k: v for k, v in structured.items() if k in HARD_CONCEPT_KEYS
+            }
+
+            def rank_relaxed(docs_: list[dict]) -> list[tuple[float, dict, list[str]]]:
+                ranked_: list[tuple[float, dict, list[str]]] = []
+                for doc in docs_:
+                    if is_excluded(doc):
+                        continue
+                    score, matched = score_document(
+                        doc, retrieval_query, float(doc.get("text_score") or 0.0)
+                    )
+                    ranked_.append((score, doc, matched))
+                ranked_.sort(key=lambda item: (-item[0], str(item[1].get("_id"))))
+                return ranked_
+
+            # Nothing in the requested city: same country first (clearly
+            # labelled), then other countries. Never mixed with each other.
+            # Only on a first page: after "show more" the city did have
+            # results, they have just all been shown.
+            if not related_ranked and plan.city and not excluded:
+                fallback_country = (
+                    plan.country
+                    or CITY_COUNTRY.get(plan.city)
+                    or self.repository.country_of_city(plan.city)
+                )
+                if fallback_country:
+                    in_country = rank_relaxed(
+                        repo_search(
+                            effective_query,
+                            city=None,
+                            country=fallback_country,
+                            structured_=relaxed_structured,
+                            limit_=50,
+                        )
+                    )
+                    if in_country:
+                        related_ranked = in_country
+                        location_fallback = {
+                            "scope": "country",
+                            "city": plan.city,
+                            "country": fallback_country,
+                        }
+                if not related_ranked:
+                    elsewhere = rank_relaxed(
+                        repo_search(
+                            effective_query,
+                            city=None,
+                            country=None,
+                            structured_=relaxed_structured,
+                            limit_=50,
+                        )
+                    )
+                    if elsewhere:
+                        related_ranked = elsewhere
+                        location_fallback = {
+                            "scope": "other_countries",
+                            "city": plan.city,
+                            "country": fallback_country,
+                        }
             if not related_ranked and (
                 plan.city
                 or plan.country
@@ -660,7 +730,20 @@ class SearchService:
                 )
                 for score, doc, matched in related_ranked[:limit]
             ]
-            if related_results:
+            if related_results and location_fallback:
+                tag = "same_country" if location_fallback["scope"] == "country" else "other_country"
+                for item in related_results:
+                    item["matched_by"] = list(dict.fromkeys([*(item.get("matched_by") or []), tag]))
+                    item["location_scope"] = tag
+                related_label = (
+                    COUNTRY_FALLBACK_MESSAGE
+                    if location_fallback["scope"] == "country"
+                    else OTHER_COUNTRIES_MESSAGE.format(
+                        place=location_fallback["city"]
+                        + (f" or elsewhere in {location_fallback['country']}" if location_fallback.get("country") else "")
+                    )
+                )
+            elif related_results:
                 related_label = NO_EXACT_MESSAGE
 
         understanding["keywords"] = search_tokens
@@ -671,6 +754,7 @@ class SearchService:
         understanding["strict_filters"] = sorted(strict)
         understanding["browse"] = browse_mode
         understanding["notes"] = notes
+        understanding["location_fallback"] = location_fallback
 
         # `results` is the ranked page (normally top 5). `total` is the
         # authoritative lexical match count, independent of the page limit.

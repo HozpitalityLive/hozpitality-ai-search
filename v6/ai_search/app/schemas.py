@@ -69,6 +69,9 @@ class SearchResult(BaseModel):
     corrected_query: str | None = None
     # Position in the list shown to the user (compare/detail responses).
     number: int | None = None
+    # Location fallback: "same_country" / "other_country" when the requested
+    # city had no results (service.py). Shown on the card.
+    location_scope: str | None = None
 
 
 class SearchUnderstanding(BaseModel):
@@ -135,6 +138,13 @@ ChatAction = Literal[
     "faq",
     "facet",
     "job_draft",
+    # Platform features (features.py)
+    "my_jobs",
+    "insight",
+    "rfq",
+    "prep",
+    "job_alert",
+    "language",
 ]
 
 
@@ -194,6 +204,15 @@ class ChatResponse(BaseModel):
     # Present for action == "job_draft": free-text field values for the
     # Post Job form. Never saved as a job by this service.
     job_draft: dict[str, str] | None = None
+    # Platform features: links to real pages, an alert offer the member can
+    # create, a quotation draft, a similar open job, and the related-list label.
+    actions: list[dict[str, Any]] | None = None
+    job_alert: dict[str, Any] | None = None
+    enquiry_draft: dict[str, Any] | None = None
+    duplicate_job: dict[str, Any] | None = None
+    related_label: str | None = None
+    profile_match: dict[str, Any] | None = None
+    translated_query: dict[str, Any] | None = None
     request_id: str | None = None
 
 

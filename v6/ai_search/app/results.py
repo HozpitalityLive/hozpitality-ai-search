@@ -231,7 +231,11 @@ def result_payload(
 ) -> dict:
     entity_id = str((doc.get("source") or {}).get("object_id") or doc.get("_id") or "")
     url, url_source = record_url(doc)
-    external_url, external_label = external_link(doc)
+    # Products open their Hozpitality product page; the seller's own website
+    # is on that page. Linking out from search sent buyers off the platform.
+    external_url, external_label = (
+        (None, None) if doc.get("entity_type") == "product" else external_link(doc)
+    )
     text = description(doc)
     matched = list(dict.fromkeys(matched))
     return {

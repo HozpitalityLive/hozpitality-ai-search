@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 from typing import Any, AsyncIterator
@@ -20,7 +21,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
-from . import answers, suggest
+from . import answers, job_ai, suggest
 from .auth import bearer_token, get_verifier
 from .chat_service import PreparedTurn
 from .config import settings
@@ -282,6 +283,61 @@ def _chat_error(exc: Exception) -> HTTPException:
         detail=str(exc)[:200],
     )
     return HTTPException(status_code=503, detail="AI chat is temporarily unavailable")
+
+
+@router.post("/chat/job-draft")
+def chat_job_draft(
+    body: dict[str, Any],
+    request: Request,
+    x_job_draft_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Full job draft for Django's "Post Job with AI" (server-to-server only).
+
+    Django calls this only when the title is not already in its Job table.
+    The LLM picks options from the job_ai_options list. Writes nothing.
+    """
+    expected = settings.job_draft_api_key
+    if not expected:
+        raise HTTPException(status_code=503, detail="Job drafting is not configured")
+    if not x_job_draft_key or not hmac.compare_digest(x_job_draft_key, expected):
+        metrics.incr("auth_rejected")
+        raise HTTPException(status_code=401, detail="Invalid key")
+    allowed, retry_after = rate_limiter.allow("job-draft", settings.rate_limit_chat_per_minute)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please slow down.",
+            headers={"Retry-After": str(max(1, int(retry_after)))},
+        )
+    container = get_container()
+    if body.get("questions_only"):
+        try:
+            count = int(body.get("question_count") or 2)
+        except (TypeError, ValueError):
+            count = 2
+        return job_ai.generate_questions(
+            str(body.get("job_title") or ""),
+            city=str(body.get("city") or ""),
+            country=str(body.get("country") or ""),
+            count=count,
+            llm=container.llm,
+        )
+    try:
+        options = job_ai.load_options(
+            container.repository.collection.database[settings.job_ai_options_collection]
+        )
+    except Exception as exc:
+        log_event("job_ai_options_error", level=logging.WARNING, error=type(exc).__name__)
+        options = {}
+    result = job_ai.generate(
+        str(body.get("job_title") or ""),
+        city=str(body.get("city") or ""),
+        country=str(body.get("country") or ""),
+        options=options,
+        llm=container.llm,
+    )
+    result["description"] = job_ai.compose_description(result["draft"])
+    return result
 
 
 @router.get("/chat/suggest")

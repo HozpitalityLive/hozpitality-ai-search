@@ -434,9 +434,17 @@ def enquiry_message(request: dict[str, Any], message: str, place: str | None) ->
     item = request["item"]
     where = f" delivered to {place}" if place else ""
     for_what = ""
-    match = re.search(r"\bfor\s+(?:an?\s+|our\s+|my\s+)?(?P<what>[a-z0-9 -]{3,60}?)(?=\s+in\b|[,.!?]|$)", message or "", re.I)
-    if match and not re.search(r"\bquote\b", match.group("what"), re.I):
-        for_what = f" for {match.group('what').strip()}"
+    for match in re.finditer(r"\bfor\s+(?:an?\s+|our\s+|my\s+)?(?P<what>[a-z0-9 -]{3,60}?)(?=\s+in\b|[,.!?]|$)", message or "", re.I):
+        what = match.group("what").strip()
+        # "quote for 200 towels" names the item itself, not what it is for.
+        if (
+            re.search(r"\bquote\b", what, re.I)
+            or re.match(r"\d", what)
+            or item.casefold() in what.casefold()
+        ):
+            continue
+        for_what = f" for {what}"
+        break
     amount = f"{qty:,} " if qty else ""
     return (
         f"Hello, I would like a quotation for {amount}{item}{for_what}{where}. "

@@ -153,6 +153,10 @@ class Settings:
     # Keep the model in GPU memory permanently ("-1m" = never unload). With
     # "30m" the first visitor after a quiet half hour waited for a cold load.
     ollama_keep_alive: str = os.getenv("OLLAMA_KEEP_ALIVE", "-1m")
+    # Shared secret for Django's server-to-server "Post Job with AI" call
+    # (POST /chat/job-draft). Empty = the route is off.
+    job_draft_api_key: str = os.getenv("JOB_DRAFT_API_KEY", "")
+    job_ai_options_collection: str = os.getenv("JOB_AI_OPTIONS_COLLECTION", "job_ai_options")
     ollama_num_ctx: int = _int("OLLAMA_NUM_CTX", 4096)
     ollama_temperature: float = _float("OLLAMA_TEMPERATURE", 0.1)
     ollama_max_answer_tokens: int = _int("OLLAMA_MAX_ANSWER_TOKENS", 320)

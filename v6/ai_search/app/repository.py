@@ -1154,6 +1154,35 @@ class SearchDocumentsRepository:
         except Exception:
             return []
 
+    def country_of_city(self, city: str | None) -> str | None:
+        """Country of a city, read from records stored with that city.
+
+        Used for the "nothing in this city, try the country" fallback, so
+        cities outside the built-in list work too. Cached per process.
+        """
+        if not city:
+            return None
+        cache = self.__dict__.setdefault("_city_country_cache", {})
+        key = city.casefold()
+        if key in cache:
+            return cache[key]
+        from .evidence import location_parts
+
+        country = None
+        try:
+            filters = self._filter(None, city, None, None, None)
+            for doc in self.collection.find(filters, {"location": 1, "country": 1}).limit(20):
+                name = location_parts(doc).get("country")
+                if name and "," not in name:
+                    country = name
+                    break
+        except Exception:
+            country = None
+        if len(cache) > 2000:
+            cache.clear()
+        cache[key] = country
+        return country
+
     def search(
         self,
         query: str,

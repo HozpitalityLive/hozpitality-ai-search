@@ -979,6 +979,13 @@ class ChatService:
             more=more,
             corrected=result.get("corrected_query"),
         )
+        location_fallback = (result.get("understanding") or {}).get("location_fallback")
+        if location_fallback and not more and not results and related and result.get("message"):
+            # Say exactly where these come from; never present them as
+            # results in the requested city.
+            summary = str(result["message"])
+            if location_fallback.get("scope") == "country" and location_fallback.get("country"):
+                summary += f" Here are results from elsewhere in {location_fallback['country']}."
         highlight = answers.search_highlight(state, results)
         turn.fallback_answer = f"{summary} {highlight}".strip()
         turn.fallback_suggestions = answers.search_suggestions(
