@@ -140,7 +140,7 @@ Deterministic parser result:
             "model": self.model,
             "stream": False,
             "think": False,
-            "keep_alive": "5m",
+            "keep_alive": getattr(settings, "ollama_keep_alive", "-1m"),
             "format": self._schema(),
             "options": {
                 "temperature": 0,

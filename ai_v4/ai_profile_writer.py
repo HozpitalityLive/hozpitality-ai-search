@@ -190,7 +190,7 @@ Every statement must be directly supported by the profile.
                 "prompt": prompt,
                 "stream": False,
                 "think": False,
-                "keep_alive": 0,
+                "keep_alive": -1,  # never unload (shared qwen3:8b with chat)
                 "options": {
                     "temperature": 0.2,
                     "top_p": 0.8,
