@@ -20,7 +20,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
-from . import answers
+from . import answers, suggest
 from .auth import bearer_token, get_verifier
 from .chat_service import PreparedTurn
 from .config import settings
@@ -81,6 +81,9 @@ def _guard(
     limit = (
         settings.rate_limit_chat_per_minute
         if kind == "chat"
+        # Type-ahead fires on (debounced) keystrokes.
+        else settings.rate_limit_search_per_minute * 4
+        if kind == "suggest"
         else settings.rate_limit_search_per_minute
     )
     allowed, retry_after = rate_limiter.allow(
@@ -279,6 +282,25 @@ def _chat_error(exc: Exception) -> HTTPException:
         detail=str(exc)[:200],
     )
     return HTTPException(status_code=503, detail="AI chat is temporarily unavailable")
+
+
+@router.get("/chat/suggest")
+def chat_suggest(
+    request: Request,
+    response: Response,
+    q: str = Query(default="", max_length=120),
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Type-ahead for the chat box (declared before /chat/{conversation_id})."""
+    _guard(request, "suggest", x_api_key, x_user_id)
+    response.headers["Cache-Control"] = "public, max-age=60"
+    try:
+        items = suggest.suggest(get_container().repository.collection, q)
+    except Exception as exc:
+        log_event("suggest_error", level=logging.ERROR, error=type(exc).__name__)
+        items = []
+    return {"suggestions": items}
 
 
 @router.post("/chat", response_model=ChatResponse)
