@@ -309,6 +309,44 @@ def _chat_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=503, detail="AI chat is temporarily unavailable")
 
 
+def _job_draft_guard(key: str | None) -> None:
+    """Django's job drafting key and the shared rate limit."""
+    expected = settings.job_draft_api_key
+    if not expected:
+        raise HTTPException(status_code=503, detail="Job drafting is not configured")
+    if not key or not hmac.compare_digest(key, expected):
+        metrics.incr("auth_rejected")
+        raise HTTPException(status_code=401, detail="Invalid key")
+    allowed, retry_after = rate_limiter.allow("job-draft", settings.rate_limit_chat_per_minute)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please slow down.",
+            headers={"Retry-After": str(max(1, int(retry_after)))},
+        )
+
+
+@router.post("/chat/job-section")
+def chat_job_section(
+    body: dict[str, Any],
+    x_job_draft_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Improve one section of a job post (server-to-server only). Writes nothing."""
+    _job_draft_guard(x_job_draft_key)
+    try:
+        return job_ai.improve_section(
+            str(body.get("job_title") or ""),
+            str(body.get("section") or ""),
+            str(body.get("action") or ""),
+            tone=str(body.get("tone") or ""),
+            content=body.get("content"),
+            brief=body.get("brief"),
+            llm=get_container().llm,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.post("/chat/job-draft")
 def chat_job_draft(
     body: dict[str, Any],
@@ -320,19 +358,7 @@ def chat_job_draft(
     Django calls this only when the title is not already in its Job table.
     The LLM picks options from the job_ai_options list. Writes nothing.
     """
-    expected = settings.job_draft_api_key
-    if not expected:
-        raise HTTPException(status_code=503, detail="Job drafting is not configured")
-    if not x_job_draft_key or not hmac.compare_digest(x_job_draft_key, expected):
-        metrics.incr("auth_rejected")
-        raise HTTPException(status_code=401, detail="Invalid key")
-    allowed, retry_after = rate_limiter.allow("job-draft", settings.rate_limit_chat_per_minute)
-    if not allowed:
-        raise HTTPException(
-            status_code=429,
-            detail="Too many requests. Please slow down.",
-            headers={"Retry-After": str(max(1, int(retry_after)))},
-        )
+    _job_draft_guard(x_job_draft_key)
     container = get_container()
     if body.get("questions_only"):
         try:
@@ -353,6 +379,11 @@ def chat_job_draft(
     except Exception as exc:
         log_event("job_ai_options_error", level=logging.WARNING, error=type(exc).__name__)
         options = {}
+    if isinstance(body.get("brief"), dict):
+        # The employer's full brief: nothing is written from the title alone.
+        return job_ai.generate_from_brief(
+            str(body.get("job_title") or ""), body["brief"], options=options, llm=container.llm
+        )
     result = job_ai.generate(
         str(body.get("job_title") or ""),
         city=str(body.get("city") or ""),
