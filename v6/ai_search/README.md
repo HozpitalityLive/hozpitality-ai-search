@@ -467,3 +467,61 @@ exposes counters (`chat_turns`, `llm_timeout`, `llm_fallback_*`,
   offered as related results, never as exact matches.
 * Relative links are only absolutized when `PUBLIC_SITE_BASE_URL` is set; records
   without `url`/`links.detail` show no link (slugs are never guessed).
+
+## AI Search 2.0
+
+`POST /chat` and `/chat/ws` also take structured fields: `module`, `operation`
+(`more`, `set_module`, `set_filters`, `clear_filters`, `set_scope`, `set_sort`,
+`repeat`, `run_saved`), `cursor`, `page_size`, `filters`, `scope`, `sort` and
+`context` (the visitor's country). Requests without them behave as before.
+Operations change the stored search; they never re-read the message text.
+
+New routes: `/chat/discover` (start-screen suggestions), `/chat/history`
+(private recent searches) and `/chat/saved` (members only).
+
+Two collections are created on first start, with their indexes:
+`ai_search_history` (expires after `SEARCH_HISTORY_TTL_DAYS`) and
+`ai_saved_searches`. `search_documents` is not changed.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `CHAT_PAGE_SIZE_MAX` | 20 | Largest result page |
+| `LOCATION_PREFERENCE_ENABLED` | true | Rank results near the visitor first |
+| `SEARCH_WINDOW_MAX` | 1000 | Deepest result a list can reach |
+| `SEARCH_EVIDENCE_SCAN_LIMIT` | 8000 | Records read to count text-only filters |
+| `CHAT_MAX_SHOWN_IDS` | 500 | Result numbers remembered per conversation |
+| `SEARCH_HISTORY_MAX_ITEMS` / `SEARCH_HISTORY_TTL_DAYS` | 20 / 90 | Recent searches kept |
+| `SAVED_SEARCH_MAX_ITEMS` | 50 | Saved searches per member |
+
+Deploy this service before the website: older versions answer 422 to the new
+fields.
+
+### Phase 2: filters, comparisons, suggestions, alerts, analytics
+
+| Part | Module | Notes |
+| --- | --- | --- |
+| Filters | `filters.py` | One filter state for typed and clicked changes. Values may be lists. `filter_options` describes the control (`chips`, `checks`, `range`, `dates`, `select`), `quick_filters` the suggested next ones |
+| Comparisons | `compare.py` | Operation `compare` with `compare_ids` (`company:12`), or plain language. An unclear name returns `comparison_choices` instead of a guess |
+| Suggestions | `personalize.py` | `GET /chat/discover`, `POST /chat/preferences`. Uses the member's own profile and searches; guests get country and general trends |
+| Alerts | `alerts.py` | Decides which records are new for a saved search. Django sends them |
+| Analytics | `analytics.py` | Events are queued and written in the background; daily totals carry no personal data |
+
+Server-to-server routes, all with the `X-Internal-Key` header:
+`POST /chat/internal/alerts/run`, `POST /chat/internal/alerts/ack` and
+`GET /chat/internal/analytics`. They sit under `/chat` because Nginx sends only
+that prefix here. They answer 503 while no key is set and 401 for a wrong one.
+
+Alert flow: `run` hands out due searches with their new records, Django
+delivers and calls `ack`. Acknowledged records are remembered in
+`ai_alert_seen` and are never offered again; an unanswered delivery is offered
+again with the same `delivery_id`.
+
+New collections, created with their indexes on first start: `ai_alert_seen`,
+`ai_user_prefs`, `ai_search_events` (expires) and `ai_search_daily`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `AI_INTERNAL_API_KEY` | `JOB_DRAFT_API_KEY` | Shared with Django; required for alerts and analytics |
+| `COMPARE_MAX_ITEMS` | 5 | Records in one comparison (2 to 10) |
+| `SEARCH_ANALYTICS_ENABLED` | true | Record search events |
+| `SEARCH_ANALYTICS_RETENTION_DAYS` | 180 | Life of single events; daily totals stay |

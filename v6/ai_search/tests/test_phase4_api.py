@@ -183,7 +183,7 @@ def test_chat_validation(client):
     assert "hi" not in r.text  # the submitted body is not echoed back
 
 
-def test_websocket_streaming_protocol(client, container):
+def test_websocket_streaming_protocol(client, container, all_llm_kinds):
     stream_llm(container, ["I found ", "5 chef jobs ", "in Dubai."])
     with client.websocket_connect("/chat/ws") as ws:
         ws.send_json(

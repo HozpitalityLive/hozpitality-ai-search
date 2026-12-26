@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import logging
+from datetime import date
 from typing import Any, AsyncIterator
 
 from fastapi import (
@@ -21,9 +22,9 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
-from . import answers, job_ai, suggest
+from . import alerts, analytics, answers, job_ai, location, paging, personalize, presentation, suggest
 from .auth import bearer_token, get_verifier
-from .chat_service import PreparedTurn
+from .chat_service import PreparedTurn, SearchExpired
 from .config import settings
 from .container import get_container
 from .conversation import ConversationConflict, ConversationForbidden
@@ -41,8 +42,14 @@ from .schemas import (
     ChatRequest,
     ChatResponse,
     ConversationView,
+    Module,
+    AlertResults,
+    EventsRequest,
+    PreferenceRequest,
+    SaveSearchRequest,
     SearchRequest,
     SearchResponse,
+    UpdateSavedRequest,
 )
 from .security import (
     api_key_valid,
@@ -51,7 +58,15 @@ from .security import (
     valid_conversation_id,
 )
 from .dialogue import interpret
-from .state import apply_intent, empty_state, normalize_state, public_state
+from .state import (
+    apply_intent,
+    empty_state,
+    normalize_state,
+    public_state,
+    restore_search,
+    saved_search,
+)
+from .user_data import owner_key
 
 router = APIRouter(tags=["MongoDB Search", "AI Chat"])
 
@@ -85,6 +100,9 @@ def _guard(
         # Type-ahead fires on (debounced) keystrokes.
         else settings.rate_limit_search_per_minute * 4
         if kind == "suggest"
+        # Scrolling and chips are searches, not questions for the assistant.
+        else settings.rate_limit_search_per_minute
+        if kind == "page"
         else settings.rate_limit_search_per_minute
     )
     allowed, retry_after = rate_limiter.allow(
@@ -273,6 +291,12 @@ def _chat_error(exc: Exception) -> HTTPException:
             status_code=409,
             detail="The conversation was updated by another request. Please retry.",
         )
+    if isinstance(exc, SearchExpired):
+        return HTTPException(
+            status_code=410, detail="These results have expired. Please run the search again."
+        )
+    if isinstance(exc, paging.InvalidCursor):
+        return HTTPException(status_code=422, detail="Invalid page cursor")
     if isinstance(exc, ConversationForbidden):
         return HTTPException(status_code=404, detail="Conversation not found")
     metrics.incr("chat_errors")
@@ -356,7 +380,274 @@ def chat_suggest(
     except Exception as exc:
         log_event("suggest_error", level=logging.ERROR, error=type(exc).__name__)
         items = []
-    return {"suggestions": items}
+    try:
+        groups = suggest.suggest_groups(get_container().repository.collection, q)
+    except Exception as exc:
+        log_event("suggest_error", level=logging.ERROR, error=type(exc).__name__)
+        groups = []
+    return {"suggestions": items, "groups": groups}
+
+
+# -- Private data: declared before /chat/{conversation_id} -------------------
+
+
+def _private(response: Response) -> None:
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+def _data_call(call, *args: Any, **kwargs: Any) -> Any:
+    try:
+        return call(*args, **kwargs)
+    except Exception as exc:
+        log_event("user_data_error", level=logging.ERROR, error=type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Search history is unavailable") from exc
+
+
+@router.get("/chat/history")
+def history_list(
+    request: Request,
+    response: Response,
+    limit: int = Query(default=8, ge=1, le=20),
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Recent searches of this member, or of this guest session."""
+    owner = owner_key(_guard(request, "search", x_api_key, x_user_id), x_session_id)
+    _private(response)
+    return {"items": jsonable_encoder(_data_call(get_container().user_data.recent, owner, limit))}
+
+
+@router.delete("/chat/history")
+def history_clear(
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    owner = owner_key(_guard(request, "search", x_api_key, x_user_id), x_session_id)
+    return {"deleted": _data_call(get_container().user_data.forget, owner)}
+
+
+@router.delete("/chat/history/{item_id}")
+def history_delete(
+    item_id: str,
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    owner = owner_key(_guard(request, "search", x_api_key, x_user_id), x_session_id)
+    return {"deleted": _data_call(get_container().user_data.forget, owner, item_id)}
+
+
+def _member(request: Request, api_key: str | None, user_header: str | None) -> str:
+    user_id = _guard(request, "search", api_key, user_header)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Sign in to use saved searches")
+    return user_id
+
+
+@router.get("/chat/saved")
+def saved_list(
+    request: Request,
+    response: Response,
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    owner = str(owner_key(_member(request, x_api_key, x_user_id), None))
+    _private(response)
+    return {"items": jsonable_encoder(_data_call(get_container().user_data.list_saved, owner))}
+
+
+@router.post("/chat/saved", status_code=201)
+def saved_create(
+    body: SaveSearchRequest,
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Keep a search of the member's own conversation, from its stored state."""
+    user_id = _member(request, x_api_key, x_user_id)
+    conversation = _conversation_or_404(body.conversation_id, user_id)
+    state = normalize_state(conversation.get("state") or {})
+    if body.search_id and not restore_search(state, body.search_id):
+        raise HTTPException(status_code=410, detail="These results have expired. Please run the search again.")
+    if not state.get("search_id"):
+        raise HTTPException(status_code=422, detail="There is no search to save yet")
+    search = saved_search(state)
+    if body.frequency not in {None, "off"} and alerts.module_of(search) is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Pick one module (for example Jobs) first. An alert watches one kind of record.",
+        )
+    owner = str(owner_key(user_id, None))
+    try:
+        item = _data_call(
+            get_container().user_data.save, owner,
+            title=" ".join((body.title or presentation.understood(state)).split()),
+            query=str(state.get("original_query") or ""),
+            search=search, frequency=body.frequency, channels=body.channels, replace_id=body.replace_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Saved search not found") from exc
+    if item is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"You can keep up to {settings.saved_max_items} saved searches. Delete one first.",
+        )
+    metrics.incr("searches_saved")
+    tracker = get_container().tracker
+    about = {"module": item["module"], "conversation_id": body.conversation_id, "search_id": state.get("search_id")}
+    tracker.record("search_saved", owner=owner, **about)
+    if item["frequency"] != "off":
+        tracker.record("alert_created", owner=owner, **about, frequency=item["frequency"])
+    return jsonable_encoder(item)
+
+
+@router.patch("/chat/saved/{item_id}")
+def saved_update(
+    item_id: str,
+    body: UpdateSavedRequest,
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    owner = str(owner_key(_member(request, x_api_key, x_user_id), None))
+    item = _data_call(
+        get_container().user_data.update_saved, owner, item_id, body.model_dump(exclude_none=True)
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="Saved search not found")
+    return jsonable_encoder(item)
+
+
+@router.delete("/chat/saved/{item_id}")
+def saved_delete(
+    item_id: str,
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    owner = str(owner_key(_member(request, x_api_key, x_user_id), None))
+    return {"deleted": _data_call(get_container().user_data.delete_saved, owner, item_id)}
+
+
+@router.get("/chat/discover")
+def chat_discover(
+    request: Request,
+    response: Response,
+    city: str | None = Query(default=None, max_length=80),
+    country: str | None = Query(default=None, max_length=80),
+    page: int = Query(default=0, ge=0, le=50),
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Starting points for an empty chat, all from current records."""
+    user_id = _guard(request, "search", x_api_key, x_user_id)
+    _private(response)
+    container = get_container()
+    repository = container.repository
+    place = location.visitor_place(repository, user_id, {"city": city, "country": country})
+    try:
+        return personalize.discover(
+            container, owner=owner_key(user_id, x_session_id), user_id=user_id, place=place, page=page
+        )
+    except Exception as exc:
+        log_event("discover_error", level=logging.ERROR, error=type(exc).__name__)
+        return {"sections": [], "location": place}
+
+
+@router.post("/chat/preferences")
+def chat_preferences(
+    body: PreferenceRequest,
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Dismiss a suggestion, remove an interest, clear or switch off personal
+    suggestions. Search itself never reads these."""
+    owner = owner_key(_guard(request, "search", x_api_key, x_user_id), x_session_id)
+    if not owner:
+        raise HTTPException(status_code=422, detail="A session is required")
+    result = _data_call(get_container().user_data.set_preferences, owner, body.action, body.value)
+    return {"personalized": result["personalized"]}
+
+
+@router.post("/chat/events", status_code=202)
+def chat_events(
+    body: EventsRequest,
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+) -> dict[str, int]:
+    """What only the browser sees: opened results and abandoned searches."""
+    user_id = _guard(request, "suggest", x_api_key, x_user_id)
+    owner, tracker = owner_key(user_id, body.session_id), get_container().tracker
+    place = body.context.model_dump(include={"city", "country"}) if body.context else {}
+    for event in body.events:
+        fields = event.model_dump(exclude_none=True, exclude={"type"})
+        if event.entity_id:
+            fields["module"] = event.entity_id.partition(":")[0]
+        tracker.record(
+            event.type, owner=owner, **fields,
+            city=location.clean_city(place.get("city")), country=location.clean_country(place.get("country")),
+        )
+    return {"accepted": len(body.events)}
+
+
+# -- Server to server (Django) -------------------------------------------------
+
+
+def _internal(key: str | None) -> None:
+    """Django's own key; never sent to a browser."""
+    expected = settings.internal_api_key
+    if not expected:
+        raise HTTPException(status_code=503, detail="Internal access is not configured")
+    if not key or not hmac.compare_digest(key.encode(), expected.encode()):
+        metrics.incr("auth_rejected")
+        raise HTTPException(status_code=401, detail="Invalid key")
+
+
+@router.post("/chat/internal/alerts/run")
+def alerts_run(
+    limit: int = Query(default=50, ge=1, le=200), x_internal_key: str | None = Header(default=None)
+) -> dict[str, Any]:
+    _internal(x_internal_key)
+    return _data_call(get_container().alerts.run_due, limit)
+
+
+@router.post("/chat/internal/alerts/ack")
+def alerts_ack(body: AlertResults, x_internal_key: str | None = Header(default=None)) -> dict[str, int]:
+    _internal(x_internal_key)
+    results = [r.model_dump() for r in body.results]
+    return {"updated": _data_call(get_container().alerts.acknowledge, results)}
+
+
+@router.get("/chat/internal/analytics")
+def analytics_report(
+    start: date,
+    end: date,
+    country: str | None = Query(default=None, max_length=80),
+    module: Module | None = None,
+    x_internal_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """The search report for the staff-only admin page."""
+    _internal(x_internal_key)
+    if end < start or (end - start).days > 366:
+        raise HTTPException(status_code=422, detail="Choose a period of up to 366 days")
+    container = get_container()
+
+    def titles(ids: list[str]) -> dict[str, str]:
+        return {str(d["_id"]): str(d.get("title") or "") for d in container.repository.fetch_by_ids(ids)}
+
+    report = _data_call(container.tracker.report, start, end, country=country, module=module, titles=titles)
+    clicks = [] if module not in {None, "job"} else _data_call(
+        analytics.member_job_clicks, container.tracker.events, start, end
+    )
+    return {**report, "member_job_clicks": clicks}
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -370,18 +661,38 @@ def chat_post(
 ) -> ChatResponse:
     with request_context(x_request_id, body.conversation_id) as rid:
         response.headers["X-Request-ID"] = rid
-        owner = _guard(request, "chat", x_api_key, x_user_id)
+        owner = _guard(request, "page" if body.operation else "chat", x_api_key, x_user_id)
         metrics.incr("chat_requests")
         try:
             result = get_container().chat.chat(
                 message=body.message,
                 conversation_id=body.conversation_id,
-                limit=min(body.limit, 5),
+                limit=body.page_size or body.limit,
                 owner_id=owner,
+                options=_turn_options(body, owner),
             )
         except Exception as exc:
-            raise _chat_error(exc) from exc
+            error = _chat_error(exc)
+            _track_failure(error, body.conversation_id)
+            raise error from exc
         return ChatResponse(**result, request_id=rid)
+
+
+def _track_failure(error: HTTPException, conversation_id: str | None) -> None:
+    # Conflicts, expired lists and bad cursors are the client's to retry.
+    if error.status_code >= 500:
+        get_container().tracker.record("search_failed", conversation_id=conversation_id)
+
+
+def _turn_options(body: ChatRequest, owner: str | None) -> dict[str, Any] | None:
+    """Structured fields plus who the search history belongs to."""
+    options = body.options()
+    if not options:
+        return None
+    key = owner_key(owner, options.pop("session_id", None))
+    if key:
+        options["history_key"] = key
+    return options
 
 
 def _conversation_or_404(conversation_id: str, owner: str | None) -> dict[str, Any]:
@@ -445,6 +756,7 @@ async def stream_turn(
     owner: str | None,
     request_id: str,
     stop: asyncio.Event,
+    options: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Yield protocol events for one chat turn.
 
@@ -459,9 +771,11 @@ async def stream_turn(
             conversation_id=conversation_id,
             limit=limit,
             owner_id=owner,
+            **({"options": options} if options else {}),
         )
     except Exception as exc:
         error = _chat_error(exc)
+        _track_failure(error, conversation_id)
         yield {
             "type": "error",
             "request_id": request_id,
@@ -518,13 +832,24 @@ async def stream_turn(
     }
 
 
+STRUCTURED_FIELDS = tuple(
+    name for name in ChatRequest.model_fields if name not in {"message", "conversation_id", "limit"}
+)
+
+
 def _parse_chat_payload(data: Any) -> ChatRequest:
     if not isinstance(data, dict):
         raise ValueError("Request must be a JSON object")
+    structured = {
+        name: data[name]
+        for name in STRUCTURED_FIELDS
+        if data.get(name) is not None
+    }
     return ChatRequest(
         message=str(data.get("message") or ""),
         conversation_id=data.get("conversation_id") or None,
         limit=int(data.get("limit") or 5),
+        **structured,
     )
 
 
@@ -607,8 +932,13 @@ async def chat_websocket(websocket: WebSocket) -> None:
                     }
                 )
                 continue
+            # Another page, a chip or a filter is a search, not a question for
+            # the assistant: it has its own limit and costs guests nothing.
             allowed, retry_after = rate_limiter.allow(
-                rate_key, settings.rate_limit_chat_per_minute
+                rate_key.replace("chat:", "page:", 1) if body.operation else rate_key,
+                settings.rate_limit_search_per_minute
+                if body.operation
+                else settings.rate_limit_chat_per_minute,
             )
             if not allowed:
                 metrics.incr("rate_limited")
@@ -624,7 +954,7 @@ async def chat_websocket(websocket: WebSocket) -> None:
                     }
                 )
                 continue
-            if owner is None and settings.guest_chat_turns_per_day > 0:
+            if owner is None and not body.operation and settings.guest_chat_turns_per_day > 0:
                 guest_ok, guest_retry = rate_limiter.allow(
                     f"guest-day:{_client_key(host, websocket.headers, None)}",
                     settings.guest_chat_turns_per_day,
@@ -670,10 +1000,11 @@ async def _run_ws_turn(
             stream_turn(
                 message=body.message,
                 conversation_id=body.conversation_id,
-                limit=body.limit,
+                limit=body.page_size or body.limit,
                 owner=owner,
                 request_id=rid,
                 stop=stop,
+                options=_turn_options(body, owner),
             )
         )
     )
@@ -742,7 +1073,9 @@ async def chat_stream(
     """Server-Sent Events variant of the WebSocket protocol."""
     with request_context(x_request_id, body.conversation_id) as rid:
         # _guard may verify a bearer token over HTTP; keep it off the event loop.
-        owner = await run_in_threadpool(_guard, request, "chat", x_api_key, x_user_id)
+        owner = await run_in_threadpool(
+            _guard, request, "page" if body.operation else "chat", x_api_key, x_user_id
+        )
     metrics.incr("chat_requests")
     stop = asyncio.Event()
 
@@ -751,10 +1084,11 @@ async def chat_stream(
             async for event in stream_turn(
                 message=body.message,
                 conversation_id=body.conversation_id,
-                limit=body.limit,
+                limit=body.page_size or body.limit,
                 owner=owner,
                 request_id=rid,
                 stop=stop,
+                options=_turn_options(body, owner),
             ):
                 if await request.is_disconnected():
                     stop.set()

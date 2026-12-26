@@ -7,7 +7,7 @@ Nothing is inferred or invented: a missing field is reported as missing.
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .normalization import normalize
@@ -209,6 +209,153 @@ def experience_years(doc: dict[str, Any]) -> float | None:
     return max(numbers) if numbers else None
 
 
+def parse_date(value: Any) -> datetime | None:
+    """Dates as the migration writes them: datetimes or ISO strings."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        for candidate in (text.replace("Z", "+00:00"), f"{text}-01", f"{text}-01-01"):
+            try:
+                parsed = datetime.fromisoformat(candidate)
+            except ValueError:
+                continue
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
+def career_years(doc: dict[str, Any]) -> float | None:
+    """Years worked, from a professional's own dated positions.
+
+    Overlapping positions are counted once. A position without an end date
+    counts up to today only when the member marked it as current. None means
+    the profile has no usable dates.
+    """
+    now = datetime.now(timezone.utc)
+    spans: list[tuple[datetime, datetime]] = []
+    for item in doc.get("experience") or []:
+        if not isinstance(item, dict):
+            continue
+        start = parse_date(item.get("start_date"))
+        end = parse_date(item.get("end_date"))
+        if item.get("is_currently_working"):
+            end = now
+        if not start or not end:
+            continue
+        end = min(end, now)
+        if start < end:
+            spans.append((start, end))
+    if not spans:
+        return None
+    spans.sort()
+    total = timedelta()
+    current_start, current_end = spans[0]
+    for start, end in spans[1:]:
+        if start <= current_end:
+            current_end = max(current_end, end)
+        else:
+            total += current_end - current_start
+            current_start, current_end = start, end
+    total += current_end - current_start
+    return round(total.days / 365.25, 1)
+
+
+def required_years(doc: dict[str, Any]) -> tuple[float, float | None] | None:
+    """(from, to) years a job asks for, read from its own text."""
+    value, _ = experience_value(doc)
+    if not value:
+        return None
+    numbers = [float(n) for n in re.findall(r"\d+", value)]
+    if not numbers:
+        return None
+    if len(numbers) > 1:
+        return min(numbers), max(numbers)
+    return numbers[0], None
+
+
+_AMOUNT_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:,\d{3})+|\d{3,7})(?:\.\d+)?\s*(k)?\b", re.I)
+_CURRENCY_RE = re.compile(r"\b(AED|USD|SAR|QAR|OMR|BHD|KWD|INR|GBP|EUR|EGP)\b", re.I)
+
+
+def pay_range(doc: dict[str, Any]) -> tuple[float, float, str | None] | None:
+    """(from, to, currency) when the job's salary text contains amounts.
+
+    Most listings say "Competitive salary"; those have no amount to compare
+    and are never claimed to match a salary filter.
+    """
+    texts = [
+        first_text(nested(doc, "job", "salary", "description")),
+        first_text(nested(doc, "job", "salary", "range", "name")),
+    ]
+    for text in texts:
+        if not text:
+            continue
+        amounts = [float(m.group(1).replace(",", "")) for m in _AMOUNT_RE.finditer(text)]
+        amounts = [a for a in amounts if a >= 100]
+        if not amounts:
+            continue
+        found = _CURRENCY_RE.search(text)
+        currency = (
+            found.group(1).upper()
+            if found
+            else first_text(nested(doc, "job", "salary", "currency", "code"))
+        )
+        return min(amounts), max(amounts), currency.upper() if currency else None
+    return None
+
+
+# Filters that only exist as dated entries or text. The repository applies
+# them to every candidate and the counts scan the same fields.
+EVIDENCE_KEYS = {
+    "career_min",
+    "career_max",
+    "required_min",
+    "required_max",
+    "pay_min",
+    "pay_max",
+    "pay_currency",
+}
+
+
+def matches_evidence(doc: dict[str, Any], wanted: dict[str, Any]) -> bool:
+    """Positive evidence for every requested evidence filter."""
+    low, high = wanted.get("career_min"), wanted.get("career_max")
+    if low is not None or high is not None:
+        years = career_years(doc)
+        if years is None:
+            return False
+        if low is not None and years < float(low):
+            return False
+        if high is not None and years > float(high):
+            return False
+    low, high = wanted.get("required_min"), wanted.get("required_max")
+    if low is not None or high is not None:
+        span = required_years(doc)
+        if span is None:
+            return False
+        start, end = span
+        if high is not None and start > float(high):
+            return False
+        if low is not None and end is not None and end < float(low):
+            return False
+        if low is not None and end is None and start < float(low):
+            return False
+    low, high = wanted.get("pay_min"), wanted.get("pay_max")
+    if low is not None or high is not None:
+        pay = pay_range(doc)
+        if pay is None:
+            return False
+        start_pay, end_pay, currency = pay
+        asked = wanted.get("pay_currency")
+        if asked and currency and str(asked).upper() != currency:
+            return False
+        if low is not None and end_pay < float(low):
+            return False
+        if high is not None and start_pay > float(high):
+            return False
+    return True
+
+
 def salary_value(doc: dict[str, Any]) -> str | None:
     """job.salary.{description, range.name, currency.code}; product pricing."""
     description = first_text(nested(doc, "job", "salary", "description"))
@@ -226,9 +373,19 @@ def salary_value(doc: dict[str, Any]) -> str | None:
     return None
 
 
+def hides_employer(doc: dict[str, Any]) -> bool:
+    """The employer asked not to be named on this listing."""
+    return doc.get("entity_type") == "job" and (
+        nested(doc, "metadata", "is_confidential") is True
+        or nested(doc, "metadata", "hide_company_details") is True
+    )
+
+
 def company_name(doc: dict[str, Any]) -> str | None:
     """The organisation a record belongs to (never the record itself)."""
     entity = doc.get("entity_type")
+    if hides_employer(doc):
+        return None
     if entity == "company":
         return None
     if entity == "professional":

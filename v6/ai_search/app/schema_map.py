@@ -99,8 +99,11 @@ SCHEMAS: dict[str, EntitySchema] = {
             "role": ("job.roles.name",),
             "department": ("job.departments.name",),
             "industry": ("job.industries.name",),
-            "employment_type": ("job.employment_type.name",),
+            # The site stores Permanent/Contract/... in one field and
+            # full/part time in the other; people use both words for either.
+            "employment_type": ("job.employment_type.name", "job.job_type.name"),
             "job_type": ("job.job_type.name",),
+            "company": ("company.name",),
             "featured": ("metadata.is_featured",),
             "status": ("metadata.job_status",),
         },
@@ -133,6 +136,10 @@ SCHEMAS: dict[str, EntitySchema] = {
             "department": ("professional.department.name",),
             "industry": ("professional.industries.name",),
             "skill": ("professional.skills.name",),
+            "company": (
+                "professional.current_company.name",
+                "professional.current_company_text",
+            ),
             "verified": ("metadata.verified",),
             "featured": ("metadata.is_featured",),
             "currently_working": ("metadata.is_working",),
@@ -187,6 +194,7 @@ SCHEMAS: dict[str, EntitySchema] = {
             "category": ("categories.name",),
             "product_type": ("product_type",),
             "condition": ("condition",),
+            "company": ("seller.company_name", "seller.name"),
             "featured": ("flags.is_featured",),
             "status": ("status",),
         },
@@ -233,6 +241,7 @@ SCHEMAS: dict[str, EntitySchema] = {
         country=_country("location.country"),
         filters={
             "event_type": ("event_type",),
+            "company": ("company.name",),
             "featured": ("flags.is_feature",),
             "status": ("status",),
         },
@@ -283,6 +292,27 @@ SCHEMAS: dict[str, EntitySchema] = {
 }
 
 
+# Date filters: which stored date each one reads.
+DATE_FILTERS: dict[str, dict[str, tuple[str, ...]]] = {
+    "posted_days": {
+        "job": ("metadata.created_at",),
+        "product": ("dates.created_at",),
+        "article": ("metadata.created_at",),
+    },
+    # Alerts only (alerts.py): when the record was added to Hozpitality.
+    "added_since": {
+        "job": ("metadata.created_at",),
+        "product": ("dates.created_at",),
+        "article": ("metadata.created_at",),
+        "company": ("created_at",),
+        "professional": ("created_at",),
+        "event": ("created_at",),
+    },
+    "date_from": {"event": ("start_datetime",)},
+    "date_to": {"event": ("start_datetime",)},
+}
+
+
 def schema(entity: str | None) -> EntitySchema | None:
     return SCHEMAS.get(entity or "")
 
@@ -301,15 +331,26 @@ def filter_paths(entity: str | None, key: str) -> tuple[str, ...]:
 
 def filter_applies(entity: str | None, key: str) -> bool:
     """Whether a filter is meaningful for an entity (filter lifetime rules)."""
-    if key in {"accommodation", "experience", "salary_min", "salary_currency"}:
+    if key in {
+        "accommodation",
+        "experience",
+        "experience_max",
+        "salary_min",
+        "salary_max",
+        "salary_currency",
+    }:
         # Evidence/text based job & professional filters (no structured field).
         return (
-            entity in {"job"}
-            if key != "experience"
-            else entity in {"job", "professional"}
+            entity in {"job", "professional"}
+            if key in {"experience", "experience_max"}
+            else entity in {"job"}
         )
     if entity not in SCHEMAS:
         return True
+    if key in DATE_FILTERS:
+        return entity in DATE_FILTERS[key]
+    if key == "mentions":
+        return entity != "faq"
     return key in SCHEMAS[entity].filters
 
 

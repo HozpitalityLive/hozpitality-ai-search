@@ -119,6 +119,18 @@ class Settings:
         5,
     )
 
+    # Chat result pages. Requests without a page size keep the original 5.
+    compare_max_items: int = max(2, min(_int("COMPARE_MAX_ITEMS", 5), 10))
+    chat_page_size_max: int = max(5, min(_int("CHAT_PAGE_SIZE_MAX", 20), 50))
+    # Candidate window per retrieval; it widens as the user pages deeper.
+    search_window: int = 100
+    search_window_max: int = _int("SEARCH_WINDOW_MAX", 1000)
+    # Records read (small projection) to count filters that only exist as text
+    # or dated entries. Larger sets are reported as "at least N".
+    evidence_scan_limit: int = _int("SEARCH_EVIDENCE_SCAN_LIMIT", 8000)
+    # Rank results near the visitor first when no location was asked for.
+    location_preference_enabled: bool = _bool("LOCATION_PREFERENCE_ENABLED", True)
+
     fuzzy_threshold: int = _int(
         "SEARCH_FUZZY_THRESHOLD",
         82,
@@ -188,7 +200,23 @@ class Settings:
     chat_ttl_days: int = _int("CHAT_TTL_DAYS", 30)
     chat_max_messages: int = _int("CHAT_MAX_MESSAGES", 20)
     chat_max_history: int = _int("CHAT_MAX_RESULT_HISTORY", 50)
-    chat_max_shown: int = _int("CHAT_MAX_SHOWN_IDS", 100)
+    chat_max_shown: int = _int("CHAT_MAX_SHOWN_IDS", 500)
+    # Private per-user (or per-guest-session) search history and saved searches.
+    history_collection: str = os.getenv("SEARCH_HISTORY_COLLECTION", "ai_search_history")
+    saved_collection: str = os.getenv("SAVED_SEARCH_COLLECTION", "ai_saved_searches")
+    alert_seen_collection: str = os.getenv("ALERT_SEEN_COLLECTION", "ai_alert_seen")
+    preferences_collection: str = os.getenv("SEARCH_PREFERENCES_COLLECTION", "ai_user_prefs")
+    events_collection: str = os.getenv("SEARCH_EVENTS_COLLECTION", "ai_search_events")
+    daily_collection: str = os.getenv("SEARCH_DAILY_COLLECTION", "ai_search_daily")
+    analytics_enabled: bool = _bool("SEARCH_ANALYTICS_ENABLED", True)
+    # Single events are kept this long; daily totals (no personal data) stay.
+    analytics_retention_days: int = _int("SEARCH_ANALYTICS_RETENTION_DAYS", 180)
+    # Django -> this service (alerts, analytics). Falls back to the key that
+    # job drafting already uses.
+    internal_api_key: str = os.getenv("AI_INTERNAL_API_KEY", "") or os.getenv("JOB_DRAFT_API_KEY", "")
+    history_max_items: int = _int("SEARCH_HISTORY_MAX_ITEMS", 20)
+    history_ttl_days: int = _int("SEARCH_HISTORY_TTL_DAYS", 90)
+    saved_max_items: int = _int("SAVED_SEARCH_MAX_ITEMS", 50)
     chat_max_message_chars: int = _int("CHAT_MAX_MESSAGE_CHARS", 1000)
 
     # --- Production hardening -------------------------------------------------

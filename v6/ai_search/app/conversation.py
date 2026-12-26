@@ -140,7 +140,9 @@ class ConversationRepository:
             existing = self.get(conversation_id)
             if existing:
                 owner = existing.get("owner_id")
-                if owner and owner_id and owner != owner_id:
+                if owner and owner != owner_id:
+                    # Also refuses guests: a signed-out visitor on a shared
+                    # computer cannot continue a member's conversation.
                     raise ConversationForbidden(conversation_id)
                 return existing
             try:
@@ -163,8 +165,15 @@ class ConversationRepository:
         action: str,
         expected_version: int | None = None,
         result_refs: list[str] | None = None,
+        message_id: str | None = None,
+        silent: bool = False,
+        owner_id: str | None = None,
     ) -> int:
         """Append a turn and replace state. Returns the new version.
+
+        ``silent`` turns (another page, a module chip, a filter) change the
+        search state without adding messages. A conversation started before
+        logging in is bound to the member on their first signed-in turn.
 
         With ``expected_version`` the write only succeeds if nobody else has
         written since the state was read (optimistic concurrency).
@@ -183,6 +192,27 @@ class ConversationRepository:
         }
         if result_refs:
             assistant_entry["result_refs"] = result_refs[:10]
+        if message_id:
+            assistant_entry["message_id"] = message_id
+        claim: dict[str, Any] = {"owner_id": owner_id} if owner_id else {}
+        if silent:
+            with timed("mongo_ms"):
+                result = self.collection.update_one(
+                    query,
+                    {
+                        "$set": {
+                            "state": state,
+                            "updated_at": now,
+                            "expires_at": self._expiry(now),
+                            "last_action": action,
+                            **claim,
+                        },
+                        "$inc": {"version": 1},
+                    },
+                )
+            if result.matched_count == 0:
+                raise ConversationConflict(conversation_id)
+            return (expected_version or 0) + 1
         with timed("mongo_ms"):
             result = self.collection.update_one(
                 query,
@@ -205,6 +235,7 @@ class ConversationRepository:
                         "updated_at": now,
                         "expires_at": self._expiry(now),
                         "last_action": action,
+                        **claim,
                     },
                     "$inc": {"version": 1},
                 },

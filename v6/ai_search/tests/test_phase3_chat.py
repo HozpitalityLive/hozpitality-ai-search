@@ -436,7 +436,7 @@ def test_compare_salary_and_location_uses_only_real_values(chat):
     # job.salary.description exactly as migrated
     assert salaries["Executive Chef"] == "AED 15,000 - 18,000 per month"
     assert all(
-        v == "Not specified" for t, v in salaries.items() if t != "Executive Chef"
+        v == "Information not available" for t, v in salaries.items() if t != "Executive Chef"
     )
 
 

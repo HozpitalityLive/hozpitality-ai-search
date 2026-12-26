@@ -18,7 +18,16 @@ State document (stored under ``state`` in ai_search_conversations):
   "result_history": [{...}],          # bounded reference history (<= 50)
   "focus": "job:1" | null,            # last result the user referred to
   "previous_focus": "job:9" | null,
-  "turn": 3
+  "turn": 3,
+  "sort": null | "newest" | "salary_high",
+  "module": null | "all",             # "all": one search across every module
+  "module_base": null | {...},        # search as it was before switching module
+  "original_query": "...",            # the message that started this search
+  "near": null | {"city", "country", "source"},  # ranking preference in use
+  "search_id": "...",                 # identity of the current result list
+  "totals": {...},                    # counts of the current result list
+  "searches": [{...}]                 # recent searches, so an older result
+                                      # list can still be continued
 }
 """
 
@@ -30,6 +39,7 @@ import json
 from typing import Any
 
 from .config import settings
+from . import filters as filter_rules
 from .dialogue import TurnIntent
 from .schema_map import filter_applies
 from .query_understanding import SearchPlan
@@ -39,12 +49,26 @@ REPO_FILTER_KEYS = {
     "industry_context",
     "supplier_category",
     "salary_min",
+    "salary_max",
     "salary_currency",
+    "experience_max",
     "employment_type",
+    "job_type",
+    "event_type",
     "verified",
     "featured",
     "currently_working",
     "accommodation",
+    "skill",
+    "company",
+    "company_size",
+    "product_type",
+    "condition",
+    "mentions",
+    "posted_days",
+    "added_since",
+    "date_from",
+    "date_to",
 }
 PLAN_FIELD_KEYS = {"level", "experience", "department", "industry", "category"}
 
@@ -72,6 +96,18 @@ def empty_state() -> dict[str, Any]:
         "previous_focus": None,
         "turn": 0,
         "job_draft": None,                # last chat job draft, for "make it part time"
+        "sort": None,
+        "module": None,
+        "module_base": None,
+        "original_query": None,
+        "near": None,
+        "search_id": None,
+        "totals": None,
+        "more_available": False,
+        "interactive": False,             # client shows filter and scope choices
+        "exclude": [],                    # records a "similar to ..." list starts from
+        "searches": [],
+        "comparison": None,               # {"entity", "ids", "active"}
     }
 
 
@@ -124,6 +160,14 @@ def public_state(state: dict[str, Any]) -> dict[str, Any]:
         "last_results": list(state.get("last_results") or []),
         "current_list": list(state.get("current_list") or []),
         "pending": state.get("pending"),
+        "sort": state.get("sort") or "relevance",
+        "module": state.get("module") or state.get("entity"),
+        "original_query": state.get("original_query"),
+        "comparison": (
+            {"entity": state["comparison"].get("entity"), "ids": list(state["comparison"].get("ids") or [])}
+            if state.get("comparison")
+            else None
+        ),
     }
 
 
@@ -148,6 +192,14 @@ def has_search(state: dict[str, Any]) -> bool:
     return bool(state.get("entity") or state.get("keywords"))
 
 
+def saved_search(state: dict[str, Any]) -> dict[str, Any]:
+    """The fields needed to run the current search again later."""
+    return {
+        **{key: copy.deepcopy(state.get(key)) for key in SEARCH_FIELDS},
+        "search_id": state.get("search_id"),
+    }
+
+
 def has_location(state: dict[str, Any]) -> bool:
     location = state.get("location") or {}
     return bool(location.get("city") or location.get("country") or location.get("raw"))
@@ -167,7 +219,17 @@ SEARCH_FIELDS = (
     "pending",
     "related",
     "related_role",
+    "sort",
+    "module",
+    "module_base",
+    "original_query",
+    "exclude",
 )
+# Kept for each recent search so that its result list can be continued.
+SNAPSHOT_FIELDS = (
+    *SEARCH_FIELDS, "topic", "shown", "near", "search_id", "totals", "more_available", "interactive",
+)
+MAX_SEARCHES = 5
 # Keywords describing people/positions transfer between jobs and
 # professionals ("chef jobs" <-> "chef professionals") but not to companies,
 # products, articles, events, awards or FAQs.
@@ -218,6 +280,13 @@ def apply_intent(state: dict[str, Any], intent: TurnIntent) -> dict[str, Any]:
     if intent.clear_filters:
         filters, strict = {}, []
 
+    if intent.set_sort is not None:
+        new["sort"] = None if intent.set_sort == "relevance" else intent.set_sort
+    if intent.changes_search():
+        new["module_base"] = None
+    if intent.set_entity:
+        new["module"] = None
+
     if intent.set_entity and intent.set_entity != new.get("entity"):
         previous = new.get("entity")
         new["entity"] = intent.set_entity
@@ -261,12 +330,26 @@ def apply_intent(state: dict[str, Any], intent: TurnIntent) -> dict[str, Any]:
             dict.fromkeys([*(new.get("keywords") or []), *intent.add_keywords])
         )[:12]
 
+    for key in list(intent.remove_filters):
+        for other in filter_rules.RANGE_NAMES.get(key, ()):
+            if other not in intent.remove_filters:
+                intent.remove_filters.append(other)
     for key in intent.remove_filters:
         filters.pop(key, None)
         if key in strict:
             strict.remove(key)
 
+    for group in filter_rules.RANGES:
+        # A new range replaces the old one: "under 5 years" after "10+".
+        if set(group) & set(intent.set_filters):
+            for key in group:
+                filters.pop(key, None)
     for key, value in intent.set_filters.items():
+        if key == "mentions" and filters.get(key):
+            # Every requirement stays: "luxury hotels", then "5-star".
+            value = list(dict.fromkeys(
+                [*filter_rules.values_of(filters[key]), *filter_rules.values_of(value)]
+            ))[:4]
         filters[key] = value
         if key in intent.strict_filters:
             if key not in strict:
@@ -351,6 +434,179 @@ def to_plan(state: dict[str, Any]) -> SearchPlan:
 
 
 # ---------------------------------------------------------------------------
+# Structured changes (module chips, quick replies, scope buttons)
+# ---------------------------------------------------------------------------
+
+MODULES = ("job", "company", "professional", "product", "event", "article")
+TOPIC_FILTERS = ("industry", "department", "category")
+
+
+def switch_module(state: dict[str, Any], module: str) -> dict[str, Any]:
+    """Same request, another module: query, place and filters are kept.
+
+    Filters the target module does not have are set aside, not lost: every
+    switch starts from the search as the user described it, so going back
+    restores them. A topic the module has no field for ("hotel" on products)
+    is searched as text instead.
+    """
+    new = copy.deepcopy(state)
+    base = copy.deepcopy(new.get("module_base")) or {
+        "keywords": list(new.get("keywords") or []),
+        "filters": dict(new.get("filters") or {}),
+        "strict_filters": list(new.get("strict_filters") or []),
+        "sort": new.get("sort"),
+    }
+    entity = None if module == "all" else module
+    keywords = list(base["keywords"])
+    filters = {}
+    for key, value in base["filters"].items():
+        if entity is None:
+            # Modules store topics in different fields: search them as text.
+            keep = key == "level"
+        else:
+            keep = filter_applies(entity, key)
+        if keep:
+            filters[key] = value
+        elif key in TOPIC_FILTERS:
+            keywords += [
+                v for v in filter_rules.values_of(value) if isinstance(v, str) and v not in keywords
+            ]
+    new.update(
+        {
+            "module_base": base,
+            "module": "all" if entity is None else None,
+            "entity": entity,
+            "entity_source": "module",
+            "keywords": keywords[:12],
+            "filters": filters,
+            "strict_filters": [k for k in base["strict_filters"] if k in filters],
+            "sort": base.get("sort") if base.get("sort") != "salary_high" or entity == "job" else None,
+            "related": None,
+            "related_role": None,
+            "pending": None,
+        }
+    )
+    new["topic"] = topic_signature(new)
+    new["last_transition"] = _structured_transition(
+        state, new, "entity_switch", f"module changed to {module}"
+    )
+    return new
+
+
+def change_filters(
+    state: dict[str, Any],
+    *,
+    set_filters: dict[str, Any] | None = None,
+    remove: list[str] | None = None,
+    clear: bool = False,
+) -> dict[str, Any]:
+    """Add or remove filters chosen in the interface (always required)."""
+    new = copy.deepcopy(state)
+    filters = dict(new.get("filters") or {})
+    strict = list(new.get("strict_filters") or [])
+    removed = set(filters) if clear else set(remove or [])
+    for name in list(removed):
+        removed |= set(filter_rules.RANGE_NAMES.get(name, ()))
+    for key in removed:
+        filters.pop(key, None)
+    if "keywords" in removed:
+        new["keywords"] = []
+    if "location" in removed:
+        new["location"] = {"city": None, "country": None, "raw": None}
+        new["location_any"] = True
+    if "sort" in removed or clear:
+        new["sort"] = None
+    # A range replaces the previous range completely.
+    for group in filter_rules.RANGES:
+        if set(set_filters or {}) & set(group):
+            for key in group:
+                filters.pop(key, None)
+    for key, value in (set_filters or {}).items():
+        filters[key] = value
+        if key not in strict:
+            strict.append(key)
+    new["filters"] = filters
+    new["strict_filters"] = [k for k in strict if k in filters]
+    new["module_base"] = None
+    new["pending"] = None
+    new["topic"] = topic_signature(new)
+    new["last_transition"] = _structured_transition(
+        state, new, "modification", "filters changed in the interface"
+    )
+    return new
+
+
+def change_scope(
+    state: dict[str, Any], scope: str, city: str | None, country: str | None
+) -> dict[str, Any]:
+    """Dubai only / entire UAE / worldwide."""
+    new = copy.deepcopy(state)
+    if scope == "worldwide":
+        new["location"] = {"city": None, "country": None, "raw": None}
+        new["location_any"] = True
+    else:
+        new["location"] = {
+            "city": city if scope == "city" else None,
+            "country": country,
+            "raw": None,
+        }
+        new["location_any"] = False
+    new["pending"] = None
+    new["topic"] = topic_signature(new)
+    new["last_transition"] = _structured_transition(
+        state, new, "modification", f"location scope changed to {scope}"
+    )
+    return new
+
+
+def _structured_transition(
+    before: dict[str, Any], after: dict[str, Any], transition: str, reason: str
+) -> dict[str, Any]:
+    old, now = _describe(before), _describe(after)
+    return {
+        "transition": transition,
+        "reason": reason,
+        "is_new_search": False,
+        "is_context_continuation": True,
+        "inherited": [k for k in old if old[k] and old[k] == now[k]],
+        "discarded": [k for k in old if old[k] and not now[k]],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Recent searches
+# ---------------------------------------------------------------------------
+
+
+def snapshot_search(state: dict[str, Any]) -> None:
+    """Remember the current result list among the recent searches."""
+    sid = state.get("search_id")
+    if not sid:
+        return
+    entry = {key: copy.deepcopy(state.get(key)) for key in SNAPSHOT_FIELDS}
+    entry["module_base"] = None
+    kept = [s for s in state.get("searches") or [] if s.get("search_id") != sid]
+    state["searches"] = [*kept, entry][-MAX_SEARCHES:]
+
+
+def restore_search(state: dict[str, Any], search_id: str) -> bool:
+    """Make a recent search the current one. False when it is not kept."""
+    if state.get("search_id") == search_id:
+        return True
+    entry = next(
+        (s for s in state.get("searches") or [] if s.get("search_id") == search_id), None
+    )
+    if entry is None:
+        return False
+    snapshot_search(state)
+    for key in SNAPSHOT_FIELDS:
+        state[key] = copy.deepcopy(entry.get(key))
+    state["pending"] = None
+    state["current_list"] = list(state.get("shown") or [])
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Result history
 # ---------------------------------------------------------------------------
 
@@ -397,8 +653,10 @@ def record_results(
     ]
     keys = [entry["key"] for entry in entries]
     state["last_results"] = keys
+    # Numbers are positions in this list, so it is as long as paging can go;
+    # full reference entries are kept for the most recent records only.
     state["current_list"] = (current + [k for k in keys if k not in current])[
-        -settings.chat_max_history :
+        : settings.chat_max_shown
     ]
     history = [
         h for h in (state.get("result_history") or []) if h.get("key") not in set(keys)
@@ -423,8 +681,21 @@ def history_lookup(state: dict[str, Any], key: str | None) -> dict[str, Any] | N
 
 def numbered_list(state: dict[str, Any]) -> list[dict[str, Any]]:
     keys = state.get("current_list") or state.get("last_results") or []
-    entries = [history_lookup(state, key) for key in keys]
-    return [entry for entry in entries if entry]
+    known = {e.get("key"): e for e in state.get("result_history") or []}
+    # Migrated records use "<type>:<id>" as _id, so an entry that fell out of
+    # the bounded history can still be loaded by its key.
+    return [
+        known.get(key)
+        or {
+            "key": key,
+            "entity_type": str(key).partition(":")[0],
+            "entity_id": str(key).partition(":")[2],
+            "doc_id": key,
+            "title": None,
+            "position": index,
+        }
+        for index, key in enumerate(keys, 1)
+    ]
 
 
 def latest_page(state: dict[str, Any]) -> list[dict[str, Any]]:

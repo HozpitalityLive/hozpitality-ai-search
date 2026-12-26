@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pymongo.collection import Collection
@@ -9,7 +9,8 @@ from pymongo.collection import Collection
 from .config import settings
 from .normalization import normalize, tokens
 from .observability import timed
-from . import schema_map
+from . import filters as filter_rules, schema_map
+from .evidence import EVIDENCE_KEYS, hides_employer, matches_evidence
 
 
 def _singular(token: str) -> str:
@@ -41,6 +42,13 @@ SOFT_FILTER_KEYS = {"salary_min", "salary_currency", "experience", "accommodatio
 # Schema facts that define WHAT a record is (supplier companies, supplier
 # industries, supplier categories): a record without them never matches.
 HARD_CONCEPT_KEYS = {"is_supplier", "industry_context", "supplier_category"}
+# A record without the value never matches these.
+REQUIRED_VALUE_KEYS = {"skill", "company", "company_size", "product_type", "condition"}
+NAMED_EMPLOYER = (
+    {"metadata.is_confidential": {"$ne": True}},
+    {"metadata.hide_company_details": {"$ne": True}},
+)
+OWN_JOB_TEXT = ("title", "summary", "job.description", "job.tags")
 # Date fields per module (jobs/articles store ISO strings in metadata).
 DATE_PATHS = ("created_at", "dates.created_at", "metadata.created_at", "start_datetime", "award_date")
 
@@ -313,8 +321,11 @@ class SearchDocumentsRepository:
         # Structured filters use the exact paths written by the migration
         # scripts. Boolean schema facts (company.is_supplier) are equality
         # checks; names are case-insensitive substring matches.
+        evidence_clause = SearchDocumentsRepository._evidence_prefilter(structured)
+        if evidence_clause:
+            clauses.append(evidence_clause)
         for key, value in structured.items():
-            if value is None or key in SOFT_FILTER_KEYS:
+            if value is None or key in SOFT_FILTER_KEYS or key in EVIDENCE_KEYS:
                 continue
             clause = SearchDocumentsRepository._structured_clause(entity, key, value)
             if clause:
@@ -344,15 +355,101 @@ class SearchDocumentsRepository:
 
     @staticmethod
     def _structured_clause(entity: str | None, key: str, value: Any) -> dict[str, Any] | None:
+        if key in schema_map.DATE_FILTERS:
+            paths = schema_map.DATE_FILTERS[key].get(entity or "", ())
+            limit = SearchDocumentsRepository._date_limit(key, value)
+            if not paths or limit is None:
+                return None
+            compare = "$lt" if key == "date_to" else "$gte"
+            # Dates are stored as datetimes or ISO text, depending on the module.
+            return {"$or": [
+                condition
+                for path in paths
+                for condition in (
+                    {path: {compare: limit}}, {path: {compare: limit.date().isoformat()}},
+                )
+            ]}
+        if key == "mentions":
+            return SearchDocumentsRepository._mentions_clause(entity, value)
         paths = schema_map.filter_paths(entity, key)
         if not paths:
             return None
         if isinstance(value, bool):
             return {"$or": [{path: value} for path in paths]}
-        pattern = re.escape(normalize(str(value)))
+        # "full time" and "Full-Time" are the same value.
+        wanted = [
+            re.sub(r"(?:\\ |\\-| |-)+", r"[\\s-]+", re.escape(normalize(str(v))))
+            for v in filter_rules.values_of(value)
+        ]
+        pattern = wanted[0] if len(wanted) == 1 else f"(?:{'|'.join(wanted)})"
         if key == "industry_context":
             pattern = f"^{pattern}$"
-        return {"$or": [{path: {"$regex": pattern, "$options": "i"}} for path in paths]}
+        clause = {"$or": [{path: {"$regex": pattern, "$options": "i"}} for path in paths]}
+        if entity == "job" and key == "company":
+            # Filtering by employer must not reveal who is behind an
+            # anonymous listing.
+            return {"$and": [clause, *NAMED_EMPLOYER]}
+        return clause
+
+    @staticmethod
+    def _date_limit(key: str, value: Any) -> datetime | None:
+        """First moment that counts (posted_days, date_from) or no longer does."""
+        midnight = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        if key == "posted_days":
+            return midnight - timedelta(days=int(value))
+        parsed = _parse_date(str(value))
+        if parsed is None:
+            return None
+        return parsed + timedelta(days=1) if key == "date_to" else parsed
+
+    @staticmethod
+    def _mentions_clause(entity: str | None, value: Any) -> dict[str, Any] | None:
+        clauses = []
+        for pattern in filter_rules.mention_patterns(value):
+            wanted = {"$regex": rf"\b{pattern}", "$options": "i"}
+            if entity == "job":
+                # The search text of a job names its employer.
+                clauses.append({"$or": [
+                    *({path: wanted} for path in OWN_JOB_TEXT),
+                    {"$and": [{"ai_search_text": wanted}, *NAMED_EMPLOYER]},
+                ]})
+            else:
+                clauses.append({"ai_search_text": wanted})
+        if not clauses:
+            return None
+        return clauses[0] if len(clauses) == 1 else {"$and": clauses}
+
+    @staticmethod
+    def _own_text(doc: dict[str, Any]) -> str:
+        if doc.get("entity_type") == "job" and hides_employer(doc):
+            values = [v for p in OWN_JOB_TEXT for v in SearchDocumentsRepository._nested_values(doc, p)]
+            return " ".join(str(v) for v in values)
+        return " ".join(str(doc.get(key) or "") for key in ("title", "ai_search_text"))
+
+    @staticmethod
+    def _evidence_prefilter(structured: dict[str, Any]) -> dict[str, Any] | None:
+        """Cheap necessary condition for evidence filters.
+
+        The exact check (evidence.matches_evidence) runs on every candidate;
+        this only keeps records without any usable value out of the window.
+        """
+        clauses: list[dict[str, Any]] = []
+        if structured.get("career_min") is not None or structured.get("career_max") is not None:
+            years = float(structured.get("career_min") or 0)
+            latest = datetime.now(timezone.utc) - timedelta(days=int(years * 365))
+            clauses.append({"$or": [
+                {"experience.start_date": {"$lte": latest}},
+                {"experience.start_date": {"$gt": "", "$lte": latest.date().isoformat()}},
+            ]})
+        if structured.get("required_min") is not None or structured.get("required_max") is not None:
+            pattern = {"$regex": r"\d\s*\+?\s*(?:years?|yrs?)", "$options": "i"}
+            clauses.append({"$or": [{"summary": pattern}, {"job.description": pattern}, {"description": pattern}]})
+        if structured.get("pay_min") is not None or structured.get("pay_max") is not None:
+            pattern = {"$regex": r"\d,?\d{2}"}
+            clauses.append({"$or": [{"job.salary.description": pattern}, {"job.salary.range.name": pattern}]})
+        if not clauses:
+            return None
+        return clauses[0] if len(clauses) == 1 else {"$and": clauses}
 
     @staticmethod
     def _projection() -> dict[str, Any]:
@@ -663,6 +760,11 @@ class SearchDocumentsRepository:
                 return False
 
         structured = structured or {}
+        if EVIDENCE_KEYS & set(structured) and not matches_evidence(doc, structured):
+            return False
+
+        def loose(value: Any) -> str:
+            return " ".join(normalize(str(value)).replace("-", " ").split())
 
         def nested_values(obj: Any, path: str) -> list[Any]:
             current = [obj]
@@ -679,8 +781,28 @@ class SearchDocumentsRepository:
             return [v for v in current if v is not None]
 
         for key, wanted in structured.items():
-            if wanted is None or key in SOFT_FILTER_KEYS:
+            if wanted is None or key in SOFT_FILTER_KEYS or key in EVIDENCE_KEYS:
                 continue
+            if key in schema_map.DATE_FILTERS:
+                limit = SearchDocumentsRepository._date_limit(key, wanted)
+                stored = [
+                    _parse_date(value)
+                    for path in schema_map.DATE_FILTERS[key].get(doc_entity or "", ())
+                    for value in nested_values(doc, path)
+                ]
+                stored = [value for value in stored if value]
+                if limit and schema_map.filter_applies(doc_entity, key) and not any(
+                    value < limit if key == "date_to" else value >= limit for value in stored
+                ):
+                    return False
+                continue
+            if key == "mentions":
+                text = SearchDocumentsRepository._own_text(doc)
+                if not all(re.search(rf"\b{p}", text, re.I) for p in filter_rules.mention_patterns(wanted)):
+                    return False
+                continue
+            if key == "company" and hides_employer(doc):
+                return False
             paths = schema_map.filter_paths(doc_entity, key)
             if not paths:
                 continue
@@ -688,7 +810,7 @@ class SearchDocumentsRepository:
             for path in paths:
                 present.extend(nested_values(doc, path))
             if not present:
-                if key in HARD_CONCEPT_KEYS:
+                if key in HARD_CONCEPT_KEYS or key in REQUIRED_VALUE_KEYS:
                     return False
                 continue
             if isinstance(wanted, bool):
@@ -697,7 +819,7 @@ class SearchDocumentsRepository:
             elif key == "industry_context":
                 if normalize(str(wanted)) not in {normalize(str(v)) for v in present}:
                     return False
-            elif not any(normalize(str(wanted)) in normalize(str(v)) for v in present):
+            elif not any(loose(w) in loose(v) for w in filter_rules.values_of(wanted) for v in present):
                 return False
 
         def numeric_values(paths: tuple[str, ...]) -> list[float]:
@@ -850,7 +972,7 @@ class SearchDocumentsRepository:
                 docs = list(
                     self.collection.find(filters, self._projection())
                     .sort([(path, -1) for path in (schema_map.schema(entity).created if schema_map.schema(entity) else ("created_at",))] + [("_id", 1)])
-                    .limit(min(limit, 100))
+                    .limit(min(max(int(limit), 1), settings.search_window_max))
                     .max_time_ms(settings.mongodb_max_time_ms)
                 )
         except Exception:
@@ -929,6 +1051,42 @@ class SearchDocumentsRepository:
                 .limit(limit)
                 .max_time_ms(settings.mongodb_max_time_ms)
             )
+
+    def find_by_name(self, entity: str, name: str, limit: int = 12) -> list[dict[str, Any]]:
+        """Records whose title contains the name as whole words."""
+        words = [w for w in re.split(r"\s+", name.strip()) if w][:8]
+        if not words or len(name.strip()) < 2:
+            return []
+        pattern = r"(?:^|[^A-Za-z0-9])" + r"\s+".join(re.escape(w) for w in words) + r"(?:$|[^A-Za-z0-9])"
+        with timed("mongo_ms"):
+            exact = self.find_by_titles(entity, [name], limit=limit)
+            if exact:
+                return exact
+            return list(
+                self.collection.find(
+                    {"entity_type": entity, "title": {"$regex": pattern, "$options": "i"}},
+                    self._projection(),
+                )
+                .limit(limit)
+                .max_time_ms(settings.mongodb_max_time_ms)
+            )
+
+    def certifications(self, ids: list[str]) -> dict[str, list[str]]:
+        """Names of the certificates on profiles (never the files)."""
+        with timed("mongo_ms"):
+            rows = list(
+                self.collection.find(
+                    {"_id": {"$in": list(ids)}, "entity_type": "professional"},
+                    {"certifications.name": 1},
+                ).max_time_ms(settings.mongodb_max_time_ms)
+            )
+        return {
+            str(row["_id"]): [
+                str(c["name"]) for c in row.get("certifications") or []
+                if isinstance(c, dict) and c.get("name")
+            ]
+            for row in rows
+        }
 
     def count_search_matches(
         self,
@@ -1018,6 +1176,162 @@ class SearchDocumentsRepository:
                 )
         except Exception:
             return 0
+
+    @staticmethod
+    def all_terms_text(query: str) -> str | None:
+        """$text expression that requires every term (quoted terms are ANDed)."""
+        terms = list(dict.fromkeys(_singular(t) for t in tokens(query)))[:8]
+        terms = [t.replace('"', "") for t in terms]
+        return " ".join(f'"{t}"' for t in terms if t) or None
+
+    def count_records(
+        self,
+        query: str,
+        *,
+        entity: str | None,
+        city: str | None = None,
+        country: str | None = None,
+        status: str | None = None,
+        is_live: bool | None = None,
+        structured: dict[str, Any] | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        predicate: Any = None,
+    ) -> tuple[int, bool]:
+        """(records containing every search term, whether that count is exact).
+
+        Without a query it counts the filters alone. A filter that has to be
+        read from text or dated entries is checked record by record over a
+        small projection; above EVIDENCE_SCAN_LIMIT the count is a minimum.
+        """
+        structured = structured or {}
+        filters = self._filter(
+            entity=entity, city=city, country=country, status=status, is_live=is_live,
+            structured=structured, date_from=date_from, date_to=date_to,
+        )
+        query = str(query or "").strip()
+        matches: list[dict[str, Any]] = []
+        if query and tokens(query):
+            text = self.all_terms_text(query)
+            if text:
+                clause: dict[str, Any] = {"$text": {"$search": text}}
+                matches.append({"$and": [clause, filters]} if filters else clause)
+            token_clauses = [
+                {"$or": [
+                    {field: {"$regex": _token_pattern(t), "$options": "i"}}
+                    for field in (*schema_map.search_fields(entity), "ai_search_text")
+                ]}
+                for t in [t for t in tokens(query) if len(t) >= 2][:8]
+            ]
+            if token_clauses:
+                matches.append({"$and": [*([filters] if filters else []), *token_clauses]})
+        elif filters:
+            matches.append(filters)
+
+        evidence = {k: v for k, v in structured.items() if k in EVIDENCE_KEYS}
+        for match in matches:
+            try:
+                with timed("mongo_ms"):
+                    if not evidence and predicate is None:
+                        return int(
+                            self.collection.count_documents(
+                                match, maxTimeMS=settings.mongodb_max_time_ms
+                            )
+                        ), True
+                    cap = settings.evidence_scan_limit
+                    seen = count = 0
+                    for doc in (
+                        self.collection.find(
+                            match,
+                            {
+                                "entity_type": 1, "title": 1, "summary": 1, "description": 1,
+                                "experience.start_date": 1, "experience.end_date": 1,
+                                "experience.is_currently_working": 1,
+                                "job.description": 1, "job.salary": 1, "job.levels": 1,
+                                "job.roles": 1, "job.tags": 1,
+                                "professional.job_level": 1, "professional.job_role": 1,
+                                "professional.resume_title": 1,
+                            },
+                        )
+                        .limit(cap)
+                        .max_time_ms(settings.mongodb_max_time_ms)
+                    ):
+                        seen += 1
+                        if evidence and not matches_evidence(doc, evidence):
+                            continue
+                        if predicate is not None and not predicate(doc):
+                            continue
+                        count += 1
+                    return count, seen < cap
+            except Exception:
+                continue
+        return 0, False
+
+    def common_values(self, entity: str, path: str, limit: int = 8) -> list[str]:
+        """Most used stored values of a field, e.g. company industries."""
+        extra = (
+            {key: value for clause in NAMED_EMPLOYER for key, value in clause.items()}
+            if entity == "job" and path.startswith("company.")
+            else None
+        )
+        rows = self.facet_values(entity=entity, path=path, limit=limit + 1, extra=extra)
+        return [r["name"] for r in rows if normalize(r["name"]) != "supplier"][:limit]
+
+    def open_job_counts(self, company_ids: list[Any]) -> dict[str, int]:
+        """Open jobs per company id. Confidential jobs are left out, so the
+        number can never reveal who is behind an anonymous listing."""
+        ids: list[Any] = []
+        for value in company_ids:
+            ids.append(value)
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                pass
+        if not ids:
+            return {}
+        pipeline = [
+            {"$match": {
+                "entity_type": "job", "company.id": {"$in": ids},
+                "metadata.is_confidential": {"$ne": True},
+                "metadata.hide_company_details": {"$ne": True},
+            }},
+            {"$group": {"_id": "$company.id", "count": {"$sum": 1}}},
+        ]
+        try:
+            with timed("mongo_ms"):
+                rows = list(self.collection.aggregate(pipeline))
+        except Exception:
+            return {}
+        return {str(r["_id"]): int(r["count"]) for r in rows}
+
+    def newest_change(self, ids: list[str]) -> str | None:
+        """Most recent stored update/creation date among records (ISO day)."""
+        if not ids:
+            return None
+        newest: datetime | None = None
+        try:
+            with timed("mongo_ms"):
+                rows = list(
+                    self.collection.find(
+                        {"_id": {"$in": list(ids)}},
+                        {"updated_at": 1, "created_at": 1, "metadata.updated_at": 1,
+                         "metadata.created_at": 1, "dates": 1},
+                    )
+                )
+        except Exception:
+            return None
+        now = datetime.now(timezone.utc)
+        for row in rows:
+            meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            dates = row.get("dates") if isinstance(row.get("dates"), dict) else {}
+            for value in (
+                row.get("updated_at"), row.get("created_at"), meta.get("updated_at"),
+                meta.get("created_at"), dates.get("updated_at"), dates.get("created_at"),
+            ):
+                parsed = _parse_date(value)
+                if parsed and parsed <= now and (newest is None or parsed > newest):
+                    newest = parsed
+        return newest.date().isoformat() if newest else None
 
     def _match_filters(
         self,
@@ -1196,6 +1510,7 @@ class SearchDocumentsRepository:
         structured: dict[str, Any] | None = None,
         date_from: datetime | None = None,
         date_to: datetime | None = None,
+        sort: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Search MongoDB search_documents.
@@ -1222,7 +1537,11 @@ class SearchDocumentsRepository:
         if not tokens(query):
             return []
 
-        candidate_limit = 100
+        candidate_limit = min(
+            max(int(limit or 0), settings.search_window), settings.search_window_max
+        )
+        created = schema_map.schema(entity).created if schema_map.schema(entity) else ()
+        newest_first = [(path, -1) for path in created] if sort == "newest" else []
 
         docs: list[dict[str, Any]] = []
 
@@ -1271,16 +1590,35 @@ class SearchDocumentsRepository:
                     ]
                 }
 
-            with timed("mongo_ms"):
-                text_docs = list(
-                    self.collection.find(
-                        text_filter,
-                        text_projection,
+            # Records containing every term first. A broad OR query ("executive
+            # chef") matches thousands of records on one word alone, which
+            # could push complete matches out of the candidate window.
+            text_docs: list[dict[str, Any]] = []
+            all_terms = self.all_terms_text(query) if len(tokens(query)) > 1 else None
+            if all_terms:
+                strict_text: dict[str, Any] = {"$text": {"$search": all_terms}}
+                with timed("mongo_ms"):
+                    text_docs = list(
+                        self.collection.find(
+                            {"$and": [strict_text, filters]} if filters else strict_text,
+                            text_projection,
+                        )
+                        .sort(newest_first or [("text_score", {"$meta": "textScore"}), ("_id", 1)])
+                        .limit(candidate_limit)
+                        .max_time_ms(settings.mongodb_max_time_ms)
                     )
-                    .sort([("text_score", {"$meta": "textScore"})])
-                    .limit(candidate_limit)
-                    .max_time_ms(settings.mongodb_max_time_ms)
-                )
+
+            if len(text_docs) < candidate_limit:
+                with timed("mongo_ms"):
+                    text_docs.extend(
+                        self.collection.find(
+                            text_filter,
+                            text_projection,
+                        )
+                        .sort(newest_first or [("text_score", {"$meta": "textScore"}), ("_id", 1)])
+                        .limit(candidate_limit)
+                        .max_time_ms(settings.mongodb_max_time_ms)
+                    )
 
             for doc in text_docs:
                 doc_id = str(
@@ -1338,11 +1676,14 @@ class SearchDocumentsRepository:
 
             try:
                 with timed("mongo_ms"):
+                    cursor = self.collection.find(
+                        fallback_filter,
+                        self._projection(),
+                    )
+                    if newest_first:
+                        cursor = cursor.sort(newest_first)
                     fallback_docs = list(
-                        self.collection.find(
-                            fallback_filter,
-                            self._projection(),
-                        )
+                        cursor
                         .limit(candidate_limit)
                         .max_time_ms(settings.mongodb_max_time_ms)
                     )

@@ -228,7 +228,33 @@ def _entity(text: str) -> str | None:
     return _entity_match(text)[0]
 
 
+_EXPERIENCE_RANGE_RE = re.compile(
+    r"\b(\d{1,2})\s*(?:-|–|—|to)\s*(\d{1,2})\s*(?:years?|yrs?)\b", re.I
+)
+_EXPERIENCE_MAX_RE = re.compile(
+    r"\b(?:under|below|less than|up to|maximum|max)\s+(\d{1,2})\s*(?:years?|yrs?)\b", re.I
+)
+
+
+def _experience_max(text: str) -> int | None:
+    """Upper end of "3-5 years", "under 2 years" or "fresher"."""
+    match = _EXPERIENCE_RANGE_RE.search(text)
+    if match:
+        return max(int(match.group(1)), int(match.group(2)))
+    match = _EXPERIENCE_MAX_RE.search(text)
+    if match:
+        return int(match.group(1))
+    if re.search(r"\b(?:freshers?|no experience|without experience)\b", text, re.I):
+        return 1
+    return None
+
+
 def _experience(text: str) -> int | None:
+    span = _EXPERIENCE_RANGE_RE.search(text)
+    if span:
+        return min(int(span.group(1)), int(span.group(2)))
+    if _EXPERIENCE_MAX_RE.search(text):
+        return None
     patterns = [
         r"\b(?:minimum|min\.?|at least|over|more than)\s+(\d{1,2})\s*(?:\+|plus)?\s*(?:years?|yrs?)\b",
         r"\b(\d{1,2})\s*(?:\+|plus)?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:experience|exp)\b",
@@ -268,6 +294,38 @@ def _date_range(text: str) -> tuple[datetime | None, datetime | None]:
     return start, end
 
 
+_MONEY = r"(\d{1,3}(?:,\d{3})+|\d{4,7})"
+_CUR = r"(aed|usd|inr|gbp|eur|sar|qar|omr|bhd|kwd)"
+
+
+def _salary_phrase(low: str) -> dict[str, Any]:
+    """"AED 3,000 - 5,000", "under AED 3,000", "10,000+ AED"."""
+    out: dict[str, Any] = {}
+
+    def amount(value: str) -> float:
+        return float(value.replace(",", ""))
+
+    match = re.search(rf"(?:\b{_CUR}\s*)?\b{_MONEY}\s*(?:-|–|—|to)\s*(?:{_CUR}\s*)?{_MONEY}\b(?:\s*{_CUR}\b)?", low)
+    if match and (match.group(1) or match.group(3) or match.group(5) or re.search(r"\b(?:salary|pay)", low)):
+        out["salary_min"], out["salary_max"] = sorted((amount(match.group(2)), amount(match.group(4))))
+        currency = match.group(1) or match.group(3) or match.group(5)
+    else:
+        match = re.search(rf"\b(under|below|less than|up to|above|over|more than|from|at least)\s+(?:{_CUR}\s*)?{_MONEY}\b(?:\s*{_CUR}\b)?", low)
+        plus = None if match else re.search(rf"(?:\b{_CUR}\s*)?\b{_MONEY}\s*\+(?:\s*{_CUR}\b)?", low)
+        if match and (match.group(2) or match.group(4) or re.search(r"\b(?:salary|pay)", low)):
+            key = "salary_max" if match.group(1) in {"under", "below", "less than", "up to"} else "salary_min"
+            out[key] = amount(match.group(3))
+            currency = match.group(2) or match.group(4)
+        elif plus and (plus.group(1) or plus.group(3) or re.search(r"\b(?:salary|pay)", low)):
+            out["salary_min"] = amount(plus.group(2))
+            currency = plus.group(1) or plus.group(3)
+        else:
+            return {}
+    if currency:
+        out["salary_currency"] = currency.upper()
+    return out
+
+
 def _extract_filters(text: str, entity: str | None) -> dict[str, Any]:
     low = text.casefold()
     filters: dict[str, Any] = {}
@@ -277,16 +335,25 @@ def _extract_filters(text: str, entity: str | None) -> dict[str, Any]:
         filters["salary_min"] = float(m.group(1).replace(",", ""))
         if m.group(2):
             filters["salary_currency"] = m.group(2).upper()
+    else:
+        filters.update(_salary_phrase(low))
+    most = _experience_max(text)
+    if most is not None:
+        filters["experience_max"] = most
 
-    employment = _phrase_in(low, ["full time", "full-time", "part time", "part-time", "contract", "temporary", "remote"])
+    employment = [
+        phrase
+        for phrase in ("full time", "full-time", "part time", "part-time", "contract", "temporary", "remote")
+        if _phrase_in(low, [phrase])
+    ]
     if employment:
-        filters["employment_type"] = employment
+        filters["employment_type"] = employment[0] if len(employment) == 1 else employment
 
     if re.search(r"\bverified\b", low):
         filters["verified"] = True
     if re.search(r"\bfeatured\b", low):
         filters["featured"] = True
-    if re.search(r"\bcurrently working\b|\bworking professionals?\b", low):
+    if re.search(r"\bcurrently (?:working|employed)\b|\bworking professionals?\b", low):
         filters["currently_working"] = True
 
     # Hospitality-specific job benefit filter used by conversational follow-ups
@@ -457,6 +524,10 @@ def understand(query: str) -> SearchPlan:
         if re.search(rf"(?<!\w){re.escape(role)}(?!\w)", low):
             role_keywords.extend(tokens(role))
 
+    keyword_text = re.sub(
+        rf"\b(?:freshers?|salary|paying|employed|currently(?:\s+working)?|working(?=\s+professionals?\b))\b|(?:\b{_CUR}\s*)?{_MONEY}\s*\+?(?:\s*{_CUR}\b)?",
+        " ", keyword_text, flags=re.I,
+    ) if plan.filters else keyword_text
     # Remove salary/experience numbers and punctuation.
     keyword_text = re.sub(r"\b\d+(?:\.\d+)?\b", " ", keyword_text)
     extracted_keywords = tokens(keyword_text)

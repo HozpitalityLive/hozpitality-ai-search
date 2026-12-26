@@ -95,3 +95,18 @@ def client(container):
 
     with TestClient(app) as test_client:
         yield test_client
+
+
+@pytest.fixture()
+def all_llm_kinds():
+    """Let every turn type call the LLM (tests of the LLM path itself)."""
+    from ai_search.app.config import settings
+
+    original = settings.chat_llm_kinds
+    object.__setattr__(
+        settings,
+        "chat_llm_kinds",
+        ("search", "more", "faq", "compare", "detail", "job_draft"),
+    )
+    yield
+    object.__setattr__(settings, "chat_llm_kinds", original)

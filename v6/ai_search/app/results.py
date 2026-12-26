@@ -75,7 +75,7 @@ def company_ref(doc: dict[str, Any]) -> dict[str, Any] | None:
     """The owning organisation with its own (template) URL when available."""
     entity = str(doc.get("entity_type") or "")
     item = schema(entity)
-    if not item or not item.company_id:
+    if not item or not item.company_id or ev.hides_employer(doc):
         return None
     ids = ev.all_values(doc, item.company_id)
     name = ev.company_name(doc)
@@ -134,6 +134,8 @@ def description(doc: dict[str, Any]) -> str | None:
 
 
 def image(doc: dict[str, Any]) -> str | None:
+    if ev.hides_employer(doc):
+        return None  # job images are the employer's logo
     item = schema(doc.get("entity_type"))
     for path in item.images if item else ():
         for value in ev.all_values(doc, path):
@@ -158,10 +160,16 @@ def metadata(doc: dict[str, Any]) -> dict[str, Any]:
         put("salary", ev.salary_value(doc))
         put("roles", ev.all_texts(doc, "job.roles.name"))
         put("posted", ev.posted_date(doc))
+        put("experience", ev.experience_value(doc)[0])
+        put("departments", ev.all_texts(doc, "job.departments.name")[:4])
+        put("job_type", ev.first_text(ev.nested(doc, "job", "job_type", "name")))
+        put("confidential", ev.hides_employer(doc) or None)
     elif entity == "professional":
         put("role", ev.first_text(ev.nested(doc, "professional", "job_role")))
         put("level", ev.level_text(doc))
         put("skills", ev.all_texts(doc, "professional.skills.name")[:5])
+        put("experience_years", ev.career_years(doc))
+        put("currently_working", ev.nested(doc, "metadata", "is_working") or None)
     elif entity == "company":
         put("industries", ev.all_texts(doc, "company.industries.name"))
         put("is_supplier", bool(ev.nested(doc, "company", "is_supplier")))
@@ -178,6 +186,8 @@ def metadata(doc: dict[str, Any]) -> dict[str, Any]:
         put("published", ev.posted_date(doc))
     elif entity == "event":
         put("starts", ev.posted_date(doc))
+        ends = ev.parse_date(doc.get("end_datetime"))
+        put("ends", ends.date().isoformat() if ends else None)
         put("status", doc.get("status"))
         put("event_type", doc.get("event_type"))
     elif entity == "award":
@@ -223,6 +233,34 @@ def match_type(matched: list[str]) -> str:
     return "lexical"
 
 
+def relevance(matched: list[str]) -> str | None:
+    """How well a record answers the request, from its real match signals.
+
+    exact    the whole phrase is its title, role, keyword, category or company
+    high     every search term appears in the record
+    related  only part of the request matches, or it is a labelled alternative
+    None     filter-only lists (no search terms to compare)
+    """
+    labels = set(matched)
+    if not labels:
+        return None  # shown by number (compare, details), not searched
+    if "hiring_match" in labels:
+        return "exact"
+    if "related_result" in labels:
+        return "related"
+    if "browse" in labels:
+        return None
+    if labels & {
+        "exact_title", "exact_alias", "exact_keyword", "exact_category", "exact_company",
+        "exact_person", "phrase_title", "alias", "keyword", "category", "company",
+        "role_phrase_match",
+    }:
+        return "exact"
+    if labels & {"all_tokens", "all_terms"}:
+        return "high"
+    return "related"
+
+
 def result_payload(
     doc: dict[str, Any],
     score: float,
@@ -258,6 +296,7 @@ def result_payload(
         "image": image(doc),
         "metadata": metadata(doc),
         "match_type": match_type(matched),
+        "relevance": relevance(matched),
         "score": round(score, 4),
         "matched_by": matched,
         "corrected_query": corrected_query,

@@ -13,6 +13,7 @@
 
 
 import argparse
+import html
 import logging
 import os
 import re
@@ -475,6 +476,9 @@ def fetch_awards(cursor, start_id, limit):
             {AWARD_COLUMNS}
         FROM base_awards
         WHERE id > %s
+          -- Unpublished awards stay out of search. Read through to_jsonb so that the
+          -- query also works before the is_published column exists.
+          AND COALESCE((to_jsonb(base_awards) ->> 'is_published')::boolean, TRUE)
         ORDER BY id
     """
 
@@ -591,8 +595,9 @@ def build_award_document(
         award["award_subtitle"]
     )
 
+    # The content is HTML written in the admin editor; search needs its text.
     description = clean_optional_text(
-        award["award_description"]
+        html.unescape(re.sub(r"<[^>]+>", " ", award["award_description"] or ""))
     )
 
     location = clean_optional_text(

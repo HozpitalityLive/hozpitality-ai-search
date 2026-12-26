@@ -25,6 +25,7 @@ from typing import Any
 
 from .normalization import normalize, tokens
 from .intent import RECORDS_QUESTION_RE, classify
+from . import filters as filter_rules
 from .schema_map import filter_applies
 from .query_understanding import (
     CITIES,
@@ -88,7 +89,13 @@ FILTER_LABELS = {
     "accommodation": "accommodation",
     "experience": "experience",
     "salary_min": "salary",
+    "salary_max": "salary",
+    "experience_max": "experience",
     "salary_currency": "salary currency",
+    "job_type": "job type",
+    "event_type": "event type",
+    "is_supplier": "suppliers",
+    "supplier_category": "supplier category",
     "employment_type": "employment type",
     "department": "department",
     "industry": "industry",
@@ -96,6 +103,15 @@ FILTER_LABELS = {
     "verified": "verified",
     "featured": "featured",
     "currently_working": "currently working",
+    "skill": "skill",
+    "company": "company",
+    "company_size": "company size",
+    "product_type": "product type",
+    "condition": "condition",
+    "mentions": "mentions",
+    "posted_days": "posted",
+    "date_from": "date",
+    "date_to": "date",
 }
 
 # Conversational filler that must never become a search keyword.
@@ -243,6 +259,16 @@ FILLER_WORDS = {
     "options",
     "more",
     "less",
+    "than",
+    "something",
+    "anything",
+    "between",
+    "least",
+    "over",
+    "under",
+    "above",
+    "below",
+    "up",
     "other",
     "others",
     "additional",
@@ -312,6 +338,10 @@ SEARCH_VERB = re.compile(
     r"are\s+there|any)\b"
 )
 
+COMPARATIVE_RE = re.compile(
+    r"\b(?:more\s+than|over|at\s+least|minimum|min|under|less\s+than|up\s+to|between)\b|\d\s*\+|\bfreshers?\b"
+)
+
 STRONG_SOURCES = {"text", "concept", "intent"}
 CONCEPT_FILTERS = {"is_supplier", "industry_context", "supplier_category"}
 SWITCH_RE = re.compile(
@@ -338,6 +368,10 @@ ORDINALS = {
 }
 _ORD = r"(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)"
 _NUM = r"(?:one|two|three|four|five|[1-5])"
+# A result by its number on the card. Lists grow with every page, so any
+# number may follow "#", "number" or "result".
+_MARKED = r"(?:#\s?|\b(?:number|result|option|item|no\.)\s*#?\s?|\bno\s+(?=[1-5]\b))(\d{1,3})\b"
+_MARKED_REF = _MARKED.replace(r"(\d{1,3})", r"\d{1,3}")
 
 
 @dataclass
@@ -365,12 +399,15 @@ class TurnIntent:
     remove_filters: list[str] = field(default_factory=list)
     strict_filters: list[str] = field(default_factory=list)
     clear_filters: bool = False
+    set_sort: str | None = None  # relevance|newest|salary_high
     fresh: bool = False
     smalltalk: str | None = None
     plan: SearchPlan | None = None
     # Conversation-state transition for search turns (see TRANSITIONS).
     transition: str | None = None
     transition_reason: str = ""
+    # Contradictory requirements to ask about (filters.conflict).
+    conflict: dict[str, Any] | None = None
 
     def changes_search(self) -> bool:
         return bool(
@@ -382,6 +419,7 @@ class TurnIntent:
             or self.set_filters
             or self.remove_filters
             or self.clear_filters
+            or self.set_sort is not None
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -399,6 +437,7 @@ class TurnIntent:
             "remove_filters": self.remove_filters,
             "strict_filters": self.strict_filters,
             "clear_filters": self.clear_filters,
+            "set_sort": self.set_sort,
             "fresh": self.fresh,
             "transition": self.transition,
             "transition_reason": self.transition_reason,
@@ -484,7 +523,12 @@ MORE_RE = re.compile(
     r"next(?:\s+(?:page|results?|\d+|ones|five|5))?|"
     r"(?:is\s+there\s+)?any(?:thing|\s+more|\s+others?)\s*(?:else)?|"
     r"what\s+else(?:\s+(?:is\s+there|do\s+you\s+have))?|"
-    r"(?:show\s+)?additional\s+results|keep\s+going|continue|load\s+more)"
+    r"(?:show\s+)?additional\s+results|keep\s+going|load\s+more|"
+    # Button wordings: they all mean "the next page of this search".
+    r"(?:continue|resume)(?:\s+(?:(?:the|this|my)\s+)?search(?:ing)?)?|"
+    r"(?:see|show|view|list)(?:\s+me)?\s+(?:all|the\s+rest|everything|remaining)"
+    r"(?:\s+(?:of\s+)?(?:them|these|results?|matches|(?:the\s+)?results?))?|"
+    r"expand(?:\s+(?:the\s+|these\s+)?(?:results?|list|search))?)"
     r")(?:\s+please)?$"
 )
 
@@ -497,7 +541,7 @@ COMPARE_RE = re.compile(
 REFERENCE_RE = re.compile(
     rf"\b(?:the\s+)?(?:{_ORD})(?:\s+(?:one|result|job|position|professional|profile|candidate|company|"
     rf"product|article|event|award|faq|item|option|match|listing))?\b"
-    r"|#\s?[1-5]\b|\b(?:number|no\.?|result|option|item)\s+[1-5]\b"
+    rf"|{_MARKED_REF}"
     r"|\b(?:the\s+)?last\s+(?:one|result|job|item)\b"
     r"|\bthat\s+(?:one|job|result|position|company|profile|product|event|article|award|candidate)\b"
     r"|\bthis\s+(?:one|job|result|position|profile|product|event|article|award|candidate)\b"
@@ -550,6 +594,11 @@ COMPARE_FIELD_TERMS = {
     "experience": r"\bexperience\b|\byears\b",
     "company": r"\bcompan(?:y|ies)\b|\bemployers?\b",
     "level": r"\blevels?\b|\bseniority\b",
+    "price": r"\bprices?\b|\bcosts?\b",
+    "industry": r"\bindustr(?:y|ies)\b",
+    "open_jobs": r"\bopen\s+jobs?\b|\bvacanc(?:y|ies)\b",
+    "company_size": r"\bsize\b|\bemployees\b",
+    "skills": r"\bskills?\b",
     "accommodation": r"\baccommodation\b|\bhousing\b|\bbenefits?\b",
     "employment_type": r"\bemployment\b|\bfull[- ]?time\b|\bpart[- ]?time\b|\bcontract\b",
     "date": r"\bdates?\b|\bposted\b|\bnewest\b|\bmost\s+recent\b",
@@ -557,7 +606,72 @@ COMPARE_FIELD_TERMS = {
 }
 
 
-def _parse_refs(low: str) -> tuple[list[int], str | None, int | None]:
+_AT_RE = re.compile(
+    r"^(?P<what>.{2,80}?)\s+(?:(?:who\s+)?(?:are\s+)?(?:currently\s+)?(?:working|employed)\s+)?(?:at|for|from|in)\s+"
+    r"(?:(?P<these>(?:these|those|the\s+(?:above|listed|same))\s+(?:compan(?:y|ies)|hotels?|employers?|suppliers?))"
+    r"|(?<=at\s)(?P<name>[^,?!]{2,80}))$",
+    re.I,
+)
+
+
+def at_company(message: str) -> tuple[str, str | None] | None:
+    """("HR managers", None) from "Find HR managers at these companies", and
+    ("HR managers", "Accor") from "HR managers at Accor"."""
+    match = _AT_RE.match(" ".join(message.split()).strip(" .!?"))
+    return (match.group("what"), match.group("name")) if match else None
+
+
+REPEAT_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:repeat|rerun|re-run|run|redo)\s+(?:(?:the|my|this|that)\s+)?"
+    r"(?:(?:last|previous|same)\s+)?search(?:\s+again)?|search\s+again|(?:the\s+)?same\s+search(?:\s+again)?)$"
+)
+
+SIMILAR_RE = re.compile(
+    r"\b(?:similar|comparable|alike)\b(?:.*\b(?:to|like|as)\b)?|\b(?:more|others?|ones|something)\s+like\s+"
+    r"(?:the\s+(?:first|second|third|fourth|fifth|last)|that\s+one|this\s+one|#\s?\d{1,3}|(?:number|result)\s+\d{1,3}|it)\b"
+)
+
+# Order wishes. The words are consumed so they never become keywords.
+SORT_PATTERNS = [
+    ("salary_high", r"\b(?:(?:sort(?:ed)?|order(?:ed)?)\s+by\s+)?(?:the\s+)?(?:highest|best|top|high(?:er)?)[\s-]+"
+                    r"(?:salar(?:y|ies)|pay(?:ing)?|paid)(?:\s+(?:jobs?\s+)?first)?\b"),
+    ("salary_high", r"\b(?:sort(?:ed)?|order(?:ed)?)\s+by\s+(?:salary|pay)(?:\s+(?:high(?:est)?(?:\s+to\s+low(?:est)?)?|desc(?:ending)?))?\b"),
+    ("relevance", r"\b(?:sort(?:ed)?|order(?:ed)?)\s+by\s+(?:relevance|best\s+match)\b|\bmost\s+relevant(?:\s+first)?\b"),
+    ("newest", r"\b(?:sort(?:ed)?|order(?:ed)?)\s+by\s+(?:date|newest|latest|(?:most\s+)?recent)(?:\s+first)?\b"
+               r"|\b(?:newest|latest|most\s+recent)(?:\s+(?:ones\s+)?first)?\b"
+               r"|\b(?:recently|newly)\s+(?:posted|added|published|listed|joined)\b|\brecent\b(?=\s+\w)"),
+]
+
+
+def _detect_sort(text: str) -> tuple[str | None, str]:
+    """(sort, text without the order wish)."""
+    for name, pattern in SORT_PATTERNS:
+        new, count = re.subn(pattern, " ", text, flags=re.I)
+        if count:
+            return name, " ".join(new.split())
+    return None, text
+
+
+_VENUE = r"(?:hotels?|resorts?|restaurants?|hotel\s+(?:groups?|chains?|brands?)|cafes?|bars?|airlines?|cruise\s+lines?|spas?)"
+# "Only from luxury hotels" on a list of people or jobs describes where they
+# work; it is not a request for hotel companies.
+VENUE_REFINEMENT_RE = re.compile(
+    rf"^(?:show\s+(?:me\s+)?)?(?:(?:only|just)\s+)?(?:(?:the\s+)?(?:ones|those|people|candidates|jobs)\s+)?"
+    rf"(?:(?:who|that)\s+(?:are|work(?:ed)?|have\s+worked)\s+)?"
+    rf"(?P<lead>from|at|in|with|for|by)\s+(?P<venue>(?:[a-z0-9&'-]+\s+){{0,3}}?{_VENUE})$"
+    rf"|^(?:only|just)\s+(?P<venue2>(?:[a-z0-9&'-]+\s+){{0,3}}?{_VENUE})$"
+)
+
+
+# "... currently working in luxury hotels": the end names the kind of employer,
+# the rest of the sentence is read as usual.
+VENUE_TAIL_RE = re.compile(
+    rf"\b(?P<work>work(?:s|ed|ing)?|employed|experienced?)\s+(?:in|at|with|for)\s+(?:a\s+|an\s+)?"
+    rf"(?P<venue>(?:[a-z0-9&'-]+\s+){{1,3}}?{_VENUE})$"
+)
+
+
+def parse_refs(low: str) -> tuple[list[int], str | None, int | None]:
     """Return (1-based positions, mode, requested count)."""
     # "first three" / "top 3" / "first 2"
     m = re.search(
@@ -573,19 +687,21 @@ def _parse_refs(low: str) -> tuple[list[int], str | None, int | None]:
 
     positions: list[int] = []
     for match in re.finditer(
-        rf"\b({_ORD})\b|#\s?([1-5])\b|\b(?:number|no\.?|result|option|item)\s+([1-5])\b",
+        rf"\b({_ORD})\b|{_MARKED}",
         low,
     ):
         word = match.group(1)
-        value = ORDINALS[word] if word else int(match.group(2) or match.group(3))
-        if value not in positions:
+        value = ORDINALS[word] if word else int(match.group(2))
+        if value and value not in positions:
             positions.append(value)
-    # "1 and 3", "2 & 4"
+    # "1 and 3", "2 & 4"; larger numbers only when comparing, because "10 and
+    # 15" elsewhere is more likely years or an amount.
+    number = r"\d{1,3}" if re.search(r"\bcompare\b", low) else r"[1-5]"
     m = re.search(
-        r"\b([1-5])\s*(?:,|and|&)\s*([1-5])(?:\s*(?:,|and|&)\s*([1-5]))?\b", low
+        rf"\b{number}(?:\s*(?:,\s*(?:and\s+)?|and|&|vs\.?|with|to)\s*{number})+\b(?!\s*(?:years?|yrs?))", low
     )
     if m and not positions:
-        positions = [int(g) for g in m.groups() if g]
+        positions = [n for n in dict.fromkeys(map(int, re.findall(r"\d+", m.group()))) if n][:5]
     if re.search(r"\b(?:the\s+)?last\s+(?:one|result|job|item)\b", low):
         positions.append(-1)
     if positions:
@@ -669,6 +785,12 @@ _FILTER_TERMS: list[tuple[str, str]] = [
     ("department", r"department"),
     ("industry", r"industry"),
     ("category", r"category"),
+    ("currently_working", r"currently\s+(?:working|employed)"),
+    ("posted_days", r"(?:date\s+posted|posted\s+date|posting\s+date)"),
+    ("date_from", r"(?:event\s+)?dates?"),
+    ("skill", r"skills?"),
+    ("company", r"(?:company|employer)"),
+    ("mentions", r"(?:luxury(?:\s+hotels?)?|(?:\d|five|four|three)[\s-]*stars?)"),
     ("verified", r"verified"),
     ("featured", r"featured"),
     ("location", r"(?:location|city|country|place)"),
@@ -803,7 +925,7 @@ def interpret(message: str, state: dict[str, Any] | None = None) -> TurnIntent:
             low,
         )
     ):
-        refs, mode, count = _parse_refs(low)
+        refs, mode, count = parse_refs(low)
         intent.action = "related_entity"
         intent.target_entity = "company"
         intent.refs = (
@@ -814,9 +936,22 @@ def interpret(message: str, state: dict[str, Any] | None = None) -> TurnIntent:
         )
         return intent
 
+    if REPEAT_RE.match(low) and has_search:
+        intent.action = "repeat"
+        return intent
+
+    # "Similar companies to the first one"
+    if last_results and SIMILAR_RE.search(low) and not MORE_RE.match(low):
+        refs, mode, _ = parse_refs(low)
+        intent.action = "similar"
+        intent.ref_mode = mode if mode in {"ordinal", "last", "focus", "previous"} else "focus"
+        intent.refs = [r - 1 if r > 0 else r for r in refs][:1]
+        intent.target_entity = _entity_match(low)[0]
+        return intent
+
     # Comparison of results already shown.
     if COMPARE_RE.search(low) and (last_results or re.search(r"\bcompare\b", low)):
-        refs, mode, count = _parse_refs(low)
+        refs, mode, count = parse_refs(low)
         intent.action = "compare"
         intent.ref_mode = mode or "all"
         intent.requested_count = count
@@ -832,7 +967,7 @@ def interpret(message: str, state: dict[str, Any] | None = None) -> TurnIntent:
     has_reference = bool(REFERENCE_RE.search(low))
     bare_reference = bool(
         re.fullmatch(
-            rf"(?:and\s+)?(?:the\s+)?(?:{_ORD}|last)(?:\s+(?:one|result|job|item|option))?|#\s?[1-5]|(?:number|result|option)\s+[1-5]",
+            rf"(?:and\s+)?(?:the\s+)?(?:{_ORD}|last)(?:\s+(?:one|result|job|item|option))?|{_MARKED_REF}",
             low,
         )
     )
@@ -841,7 +976,7 @@ def interpret(message: str, state: dict[str, Any] | None = None) -> TurnIntent:
         and has_reference
         and (bare_reference or DETAIL_VERB_RE.search(low))
     ):
-        refs, mode, _ = _parse_refs(low)
+        refs, mode, _ = parse_refs(low)
         if mode in {"ordinal", "last", "focus", "previous"}:
             intent.action = "detail"
             intent.ref_mode = mode
@@ -944,6 +1079,36 @@ def _interpret_search(
     )
     residual_text = " ".join(residual_text.split())
 
+    sort, unsorted = _detect_sort(residual_text)
+    if sort:
+        intent.set_sort = sort
+        if has_search or len(unsorted.split()) > 1:
+            residual_text = unsorted
+
+    venue_terms: list[str] = []
+    venue = VENUE_REFINEMENT_RE.match(residual_text.casefold().strip(" .!?"))
+    if venue and has_search and (
+        state_entity in {"job", "professional"} or state.get("module") == "all"
+    ):
+        venue_terms = [
+            singular(t)
+            for t in tokens(venue.group("venue") or venue.group("venue2"))
+            if t not in FILLER_WORDS
+        ]
+        residual_text = ""
+    elif has_search and state_entity in {"job", "professional"}:
+        tail = VENUE_TAIL_RE.search(residual_text.casefold().strip(" .!?"))
+        if tail:
+            venue_terms = [singular(t) for t in tokens(tail.group("venue")) if t not in FILLER_WORDS]
+            residual_text = residual_text[: tail.start("venue")].strip()
+            residual_text = re.sub(r"\s+(?:in|at|with|for)(?:\s+an?)?$", "", residual_text)
+
+    stars, residual_text = filter_rules.take_stars(residual_text)
+    # Dates and skills have their own fields; their words are not search text.
+    named_entity = _entity_match(residual_text)[0] or state_entity
+    dates, residual_text = filter_rules.take_dates(residual_text, named_entity)
+    skill, residual_text = filter_rules.take_skill(residual_text, named_entity)
+
     plan = understand(residual_text) if residual_text else SearchPlan()
     intent.plan = plan
 
@@ -997,6 +1162,13 @@ def _interpret_search(
         filters["industry"] = plan.industry
     if plan.category:
         filters["category"] = plan.category
+    filters.update(filter_rules.stated_bounds(low))
+    filters.update(dates)
+    if skill:
+        filters["skill"] = skill
+    mentions = [m for m in (" ".join(venue_terms), stars) if m]
+    if mentions:
+        filters["mentions"] = mentions[0] if len(mentions) == 1 else mentions
     for key in removed:
         filters.pop(key, None)
     # Filter lifetime (schema_map): a filter that the target entity does not
@@ -1006,10 +1178,15 @@ def _interpret_search(
     if target_entity:
         for key in [k for k in filters if not filter_applies(target_entity, k)]:
             value = filters.pop(key)
-            if key in {"industry", "department", "category"} and isinstance(value, str):
+            if key in {"industry", "department", "category", "skill"} and isinstance(value, str):
                 # Not a structured field of this entity, but still the user's
                 # topic ("hospitality awards"): search it as a keyword.
                 demoted_topics.append(value)
+    intent.conflict = filter_rules.conflict(residual_text or low, filters)
+    for key in (intent.conflict or {}).get("keys", []):
+        filters.pop(key, None)
+        if key == "location":
+            intent.set_location = None
     intent.set_filters = filters
 
     # ---- keywords ----------------------------------------------------------------
@@ -1057,7 +1234,13 @@ def _interpret_search(
         SEARCH_VERB.match(residual_text or low) or RECORDS_QUESTION_RE.search(low)
     )
     switch_phrase = bool(SWITCH_RE.search(low))
-    own_topic = bool(keywords or set(plan.filters or {}) & CONCEPT_FILTERS)
+    own_topic = bool(
+        keywords
+        or set(plan.filters or {}) & CONCEPT_FILTERS
+        or plan.industry
+        or plan.department
+        or plan.category
+    )
     if not has_search:
         intent.transition, why = "new_search", "no active search"
     elif explicit_entity and explicit_entity != state_entity:
@@ -1079,6 +1262,10 @@ def _interpret_search(
         and (own_topic or intent.set_location)
     ):
         intent.transition, why = "new_search", f"complete new {explicit_entity} request"
+    elif explicit_entity and own_topic and intent.set_location and not refinement:
+        # "hotel suppliers in Dubai" after "5 star resorts in Dubai": type,
+        # topic and place are all stated, so nothing is left to inherit.
+        intent.transition, why = "new_search", f"{explicit_entity} request with its own topic and place"
     elif intent.changes_search():
         intent.transition, why = "modification", "refines the current search"
     else:
@@ -1097,6 +1284,17 @@ def _interpret_search(
         strict.append("level")
     if filters.get("accommodation") is True:
         strict.append("accommodation")
+    if (
+        target_entity == "professional"
+        and {"experience", "experience_max"} & set(filters)
+        and (restrictive or has_search or COMPARATIVE_RE.search(low))
+    ):
+        # Profiles carry dated positions, so a stated number of years can be
+        # checked instead of guessed.
+        strict += [k for k in ("experience", "experience_max") if k in filters]
+    if has_search and {"salary_min", "salary_max"} & set(filters):
+        strict += [k for k in ("salary_min", "salary_max") if k in filters]
+    strict += [k for k in (*dates, "skill", "mentions") if k in filters]
     intent.strict_filters = strict
 
     if not intent.changes_search() and not has_search:

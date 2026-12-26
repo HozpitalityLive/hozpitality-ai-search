@@ -79,3 +79,10 @@ RATE_LIMIT_SEARCH_PER_MINUTE=120
 CORS_ALLOW_ORIGINS=https://www.hozpitality.com,http://localhost:3000
 LOG_LEVEL=INFO
 LOG_JSON=true
+
+# --- AI Search 2.0 -------------------------------------------------------------------
+# Shared with Django (alerts, analytics). Empty = JOB_DRAFT_API_KEY is used.
+AI_INTERNAL_API_KEY=
+COMPARE_MAX_ITEMS=5
+SEARCH_ANALYTICS_ENABLED=true
+SEARCH_ANALYTICS_RETENTION_DAYS=180

@@ -18,6 +18,8 @@ from ai_search.app.ollama_client import (
     strip_think,
 )
 
+pytestmark = pytest.mark.usefixtures("all_llm_kinds")
+
 CID = "conversation-llm-0001"
 
 
@@ -222,7 +224,7 @@ def test_compare_prompt_contains_only_real_fields(container):
     r = chat.chat(message="Compare the first three", conversation_id=CID)
     assert r["action"] == "compare"
     assert r["answer"].startswith("#1 offers")
-    assert '"comparison"' in captured["user"] and "Not specified" in captured["user"]
+    assert '"comparison"' in captured["user"] and "Information not available" in captured["user"]
     assert captured["num_predict"] == 480
 
 

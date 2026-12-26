@@ -10,10 +10,12 @@ from __future__ import annotations
 import json
 import random
 import re
+from datetime import datetime, timezone
 from typing import Any
 
-from . import evidence as ev
-from .dialogue import FILTER_LABELS, entity_label
+from . import compare, evidence as ev, filters as filter_rules
+from .dialogue import FILTER_LABELS, entity_label, singular
+from .normalization import normalize
 from .security import clean_untrusted_text, contains_injection, strip_unknown_urls
 
 SYSTEM_PROMPT = (
@@ -72,7 +74,8 @@ TASK_INSTRUCTIONS = {
     ),
     "compare": (
         "A comparison table of the supplied records is shown separately. In one to three sentences, "
-        "point out the most important differences, using only the listed field values. "
+        "point out the most important differences, using only the listed field values. Be neutral: never name "
+        "an overall winner, and when you say one record is better, say for which criterion. "
         'Return {"answer": "...", "suggestions": ["..."]}.'
     ),
     "detail": (
@@ -177,6 +180,16 @@ def location_text(state: dict[str, Any]) -> str | None:
     return location.get("city") or location.get("raw") or location.get("country")
 
 
+_ACRONYMS = {"hr", "f&b", "it", "gm", "cdp", "hvac", "uae", "pos", "crm"}
+# Keywords are stored without a plural "s"; this one is not a plural.
+_NOT_PLURAL = {"sou": "sous"}
+
+
+def show_words(words: list[str]) -> str:
+    words = [_NOT_PLURAL.get(str(w), str(w)) for w in words]
+    return " ".join(w.upper() if w in _ACRONYMS else w for w in words)
+
+
 def describe_search(state: dict[str, Any], count: int = 2) -> str:
     keywords = " ".join(state.get("keywords") or [])
     entity = state.get("entity")
@@ -191,13 +204,27 @@ def describe_search(state: dict[str, Any], count: int = 2) -> str:
             "company" if count == 1 else "companies"
         ) + f" hiring {state.get('related_role') or ''}".rstrip()
         keywords = ""
+    if state.get("interactive") and not state.get("related"):
+        # "hotel jobs", as people say it, unless it is a required filter.
+        soft = [
+            str(filters[k])
+            for k in ("level", "department", "industry")
+            if filters.get(k) and k not in (state.get("strict_filters") or [])
+        ]
+        filters = {k: v for k, v in filters.items() if str(v) not in soft}
+        keywords = show_words([*soft, *(state.get("keywords") or [])])
+        industry = str((state.get("filters") or {}).get("industry") or "")
+        if entity == "company" and industry in soft and industry.endswith("s") and noun in {"company", "companies"}:
+            # "luxury hotels", not "hotels luxury companies".
+            noun = singular(industry) if count == 1 else industry
+            keywords = show_words([*(w for w in soft if w != industry), *(state.get("keywords") or [])])
     subject = f"{keywords} {noun}".strip() if keywords else noun
     if entity == "professional" and keywords:
         subject = f"{keywords} professional{'s' if count != 1 else ''}"
     place = location_text(state)
     if place:
         subject += f" in {place}"
-    qualifiers = describe_filters(state.get("filters") or {})
+    qualifiers = describe_filters(filters)
     if qualifiers:
         subject += f" ({qualifiers})"
     return subject
@@ -211,23 +238,49 @@ def describe_filters(filters: dict[str, Any]) -> str:
     if filters.get("accommodation") is True:
         parts.append("with accommodation")
     if filters.get("experience") is not None:
-        parts.append(f"{filters['experience']}+ years experience")
-    if filters.get("employment_type"):
-        parts.append(str(filters["employment_type"]))
-    if filters.get("salary_min"):
+        most = filters.get("experience_max")
+        parts.append(
+            f"{filters['experience']}+ years experience"
+            if most is None
+            else f"{filters['experience']}-{most} years experience"
+        )
+    elif filters.get("experience_max") is not None:
+        parts.append(f"up to {filters['experience_max']} years experience")
+    for key in ("employment_type", "job_type"):
+        if filters.get(key):
+            parts.append(filter_rules.text_of(filters[key]))
+    if filters.get("event_type"):
+        parts.append(f"{filter_rules.text_of(filters['event_type'])} entry")
+    if filters.get("currently_working"):
+        parts.append("currently employed")
+    if filters.get("salary_max"):
+        currency = filters.get("salary_currency") or ""
+        low = f"{filters['salary_min']:,.0f} to " if filters.get("salary_min") else "up to "
+        parts.append(f"salary {low}{currency} {filters['salary_max']:,.0f}".replace("  ", " "))
+    elif filters.get("salary_min"):
         currency = filters.get("salary_currency") or ""
         parts.append(
-            f"salary from {currency} {filters['salary_min']:g}".replace("  ", " ")
+            f"salary from {currency} {filters['salary_min']:,.0f}".replace("  ", " ")
         )
-    for key in ("department", "industry", "category"):
+    for key in (
+        "department", "industry", "category", "skill", "company", "company_size", "product_type",
+        "condition",
+    ):
         if filters.get(key):
-            parts.append(f"{FILTER_LABELS[key]}: {filters[key]}")
+            parts.append(f"{FILTER_LABELS[key]}: {filter_rules.text_of(filters[key])}")
+    if filters.get("mentions"):
+        parts.append(f"mentioning {filter_rules.text_of(filters['mentions'], ' and ')}")
+    if filters.get("posted_days"):
+        parts.append(filter_rules.posted_label(filters["posted_days"]).casefold())
+    dates = filter_rules.date_label(filters)
+    if dates:
+        parts.append(dates)
     if filters.get("verified"):
         parts.append("verified")
     if filters.get("featured"):
         parts.append("featured")
     if filters.get("supplier_category"):
-        parts.append(f"supplier category: {filters['supplier_category']}")
+        parts.append(f"supplier category: {filter_rules.text_of(filters['supplier_category'])}")
     return ", ".join(parts)
 
 
@@ -250,6 +303,12 @@ def search_answer(
             return (
                 f"{prefix}I found {total} {describe_search(state, total)}. "
                 f"Here are the top {n} results."
+            )
+        exact = sum(1 for r in results if r.get("relevance") != "related")
+        if 0 < exact < n:
+            return (
+                f"{prefix}I found {exact} {describe_search(state, exact)}, "
+                f"and {n - exact} related {'result' if n - exact == 1 else 'results'}."
             )
         return f"{prefix}I found {n} {describe_search(state, n)}. Here are the top {n} results."
     target = describe_search(state, 2)
@@ -573,7 +632,136 @@ COMPARE_FIELDS: list[tuple[str, str]] = [
     ("accommodation", "Accommodation"),
     ("category", "Category"),
     ("date", "Posted"),
+    ("tags", "Skills and tags"),
+    ("status", "Status"),
 ]
+
+
+# What is worth comparing in the other modules. Jobs keep COMPARE_FIELDS.
+MODULE_COMPARE_FIELDS: dict[str, list[tuple[str, str]]] = {
+    "company": [
+        ("industry", "Industry"),
+        ("location", "Location"),
+        ("about", "About"),
+        ("supplier_categories", "Supplies"),
+        ("company_size", "Company size"),
+        ("open_jobs", "Open jobs"),
+        ("supplier", "Supplier"),
+        ("verified", "Verified"),
+    ],
+    "professional": [
+        ("role", "Role"),
+        ("company", "Company"),
+        ("location", "Location"),
+        ("level", "Level"),
+        ("experience", "Experience"),
+        ("skills", "Skills"),
+        ("department", "Department"),
+        ("certifications", "Certifications"),
+        ("currently_working", "Currently employed"),
+        ("verified", "Verified"),
+    ],
+    "product": [
+        ("company", "Seller"),
+        ("category", "Category"),
+        ("price", "Price"),
+        ("about", "Description"),
+        ("product_type", "Product type"),
+        ("condition", "Condition"),
+        ("location", "Location"),
+        ("date", "Listed"),
+    ],
+    "event": [
+        ("starts", "Starts"),
+        ("ends", "Ends"),
+        ("location", "Location"),
+        ("address", "Venue"),
+        ("event_type", "Type"),
+        ("company", "Organiser"),
+        ("registration", "Registration"),
+        ("status", "Status"),
+    ],
+    "article": [
+        ("company", "Author"),
+        ("category", "Category"),
+        ("date", "Published"),
+    ],
+}
+
+
+def compare_fields_for(docs: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    kinds = {str(d.get("entity_type") or "") for d in docs}
+    if len(kinds) == 1:
+        return MODULE_COMPARE_FIELDS.get(next(iter(kinds)), COMPARE_FIELDS)
+    return COMPARE_FIELDS
+
+
+def _short(value: Any, limit: int = 180) -> str | None:
+    return clean_untrusted_text(value, limit) or None if isinstance(value, str) else None
+
+
+def _event_status(doc: dict[str, Any]) -> str | None:
+    start, end = ev.parse_date(doc.get("start_datetime")), ev.parse_date(doc.get("end_datetime"))
+    now = datetime.now(timezone.utc)
+    if not start:
+        return ev.first_text(doc.get("status"))
+    if start > now:
+        return "Upcoming"
+    return "Ended" if (end or start) < now else "Under way"
+
+
+def module_fields(doc: dict[str, Any]) -> dict[str, str]:
+    """Stored facts for MODULE_COMPARE_FIELDS (missing ones say so)."""
+    entity = doc.get("entity_type")
+    fields: dict[str, Any] = {}
+    if entity == "company":
+        fields = {
+            "industry": ", ".join(ev.all_texts(doc, "company.industries.name")[:4]),
+            "company_size": ev.first_text(ev.nested(doc, "metadata", "no_of_employees")),
+            "open_jobs": doc.get("_open_jobs"),
+            "about": _short(doc.get("summary")),
+            "supplier_categories": ", ".join(ev.all_texts(doc, "company.supplier_categories.name")[:4]),
+            "supplier": "Yes" if ev.nested(doc, "company", "is_supplier") else "No",
+        }
+    elif entity == "professional":
+        years = ev.career_years(doc)
+        fields = {
+            "role": ev.first_text(ev.nested(doc, "professional", "job_role")),
+            "skills": ", ".join(ev.all_texts(doc, "professional.skills.name")[:5]),
+            "currently_working": "Yes" if ev.nested(doc, "metadata", "is_working") else None,
+            "department": ev.first_text(ev.nested(doc, "professional", "department")),
+            "certifications": ", ".join(clean_untrusted_text(c, 80) for c in (doc.get("_certifications") or [])[:4]),
+        }
+        if years is not None:
+            fields["experience"] = f"{years:g} years (from dated positions)"
+    elif entity == "product":
+        fields = {
+            "price": ev.salary_value(doc),
+            "about": _short(doc.get("description")),
+            "product_type": ev.first_text(doc.get("product_type")),
+            "condition": ev.first_text(doc.get("condition")),
+        }
+    elif entity == "job":
+        fields = {
+            "tags": ", ".join(ev.all_texts(doc, "job.tags")[:6]),
+            "status": "Open",  # only current listings are compared
+        }
+    elif entity == "event":
+        ends = ev.parse_date(doc.get("end_datetime"))
+        fields = {
+            "starts": ev.posted_date(doc),
+            "ends": ends.date().isoformat() if ends else None,
+            "address": ev.location_parts(doc).get("address"),
+            "event_type": ev.first_text(doc.get("event_type")),
+            "registration": "Online registration" if doc.get("payment_link") else None,
+            "status": _event_status(doc),
+        }
+    if entity in {"company", "professional"}:
+        fields["verified"] = "Yes" if ev.nested(doc, "metadata", "verified") is True else "No"
+    return {
+        key: str(value) if value not in (None, "") else NOT_SPECIFIED
+        for key, value in fields.items()
+    }
 
 
 def record_fields(doc: dict[str, Any]) -> dict[str, str]:
@@ -605,11 +793,12 @@ def build_comparison(
     docs: list[dict[str, Any]],
     requested_fields: list[str],
 ) -> dict[str, Any]:
-    wanted = [f for f in requested_fields if f in dict(COMPARE_FIELDS)]
-    fields = [(k, label) for k, label in COMPARE_FIELDS if not wanted or k in wanted]
+    available = compare_fields_for(docs)
+    wanted = [f for f in requested_fields if f in dict(available)]
+    fields = [(k, label) for k, label in available if not wanted or k in wanted]
     items = []
     for entry, doc in zip(entries, docs):
-        values = record_fields(doc)
+        values = {**record_fields(doc), **module_fields(doc)}
         items.append(
             {
                 "number": entry.get("position"),
@@ -619,19 +808,37 @@ def build_comparison(
                 "values": {key: values[key] for key, _ in fields},
             }
         )
+        if not entry.get("position"):
+            items[-1]["url"] = entry.get("url")
+        items[-1]["id"] = str(doc.get("_id"))
+        items[-1]["values"] = {
+            key: compare.MISSING if value == NOT_SPECIFIED else value
+            for key, value in items[-1]["values"].items()
+        }
     # Drop rows where every record is "Not specified", unless explicitly asked.
     if not wanted:
         fields = [
             (key, label)
             for key, label in fields
-            if any(item["values"][key] != NOT_SPECIFIED for item in items)
+            if any(item["values"][key] != compare.MISSING for item in items)
         ] or fields[:2]
         for item in items:
             item["values"] = {key: item["values"][key] for key, _ in fields}
     return {
-        "fields": [{"key": key, "label": label} for key, label in fields],
+        "entity": str(docs[0].get("entity_type")) if docs else None,
+        "ids": [item["id"] for item in items],
+        "fields": [
+            {
+                "key": key, "label": label,
+                "different": len({normalize(item["values"][key]) for item in items}) > 1,
+            }
+            for key, label in fields
+        ],
         "items": items,
-        "columns": ["Field", *[f"#{item['number']} {item['title']}" for item in items]],
+        "columns": [
+            "Field",
+            *[f"#{item['number']} {item['title']}" if item["number"] else item["title"] for item in items],
+        ],
         "rows": [
             [label, *[item["values"][key] for item in items]] for key, label in fields
         ],
@@ -658,7 +865,7 @@ def comparison_answer(
     comparison: dict[str, Any], question_fields: list[str], note: str | None = None
 ) -> str:
     items = comparison["items"]
-    titles = ", ".join(f"#{i['number']} {i['title']}" for i in items)
+    titles = ", ".join(f"#{i['number']} {i['title']}" if i["number"] else i["title"] for i in items)
     lines = [
         f"Here is a comparison of {titles}."
         if len(items) != 2
@@ -669,10 +876,10 @@ def comparison_answer(
     if "experience" in question_fields:
         numbers = []
         for item in items:
-            value = item["values"].get("experience", NOT_SPECIFIED)
+            value = item["values"].get("experience", compare.MISSING)
             found = (
                 [float(n) for n in re.findall(r"\d+(?:\.\d+)?", value)]
-                if value != NOT_SPECIFIED
+                if value != compare.MISSING
                 else []
             )
             if found:
@@ -680,7 +887,8 @@ def comparison_answer(
         if numbers:
             best = max(numbers, key=lambda pair: pair[0])
             lines.append(
-                f"#{best[1]['number']} {best[1]['title']} mentions the most experience "
+                (f"#{best[1]['number']} " if best[1]["number"] else "")
+                + f"{best[1]['title']} mentions the most experience "
                 f"({best[1]['values']['experience']})."
             )
         else:
@@ -690,7 +898,7 @@ def comparison_answer(
         if key == "experience" and "experience" in question_fields:
             continue  # already answered above
         specified = [
-            i for i in items if i["values"].get(key, NOT_SPECIFIED) != NOT_SPECIFIED
+            i for i in items if i["values"].get(key, compare.MISSING) != compare.MISSING
         ]
         if not specified and (not question_fields or key in question_fields):
             lines.append(f"{field['label']} is not specified for any of them.")
